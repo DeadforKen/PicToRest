@@ -19,7 +19,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      # v6 reads the repository hash algorithm, so checkout works with this
+      # SHA-256 repository (v5 always runs "git init" as SHA-1).
+      - uses: actions/checkout@v6
         with:
           # A full clone avoids "couldn't find remote ref" when the event SHA
           # is not advertised by the remote yet.
