@@ -6,7 +6,7 @@ use std::path::Path;
 
 use exif::{In, Tag};
 use image::imageops::FilterType;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{DynamicImage, RgbaImage};
 
 use crate::error::{AppError, Result};
 use crate::model::{FormatKind, PhotoMeta, is_supported_extension};
@@ -16,8 +16,6 @@ use crate::util;
 pub const MAX_SIDE: u32 = 32768;
 /// Largest accepted pixel count.
 pub const MAX_PIXELS: u64 = 120_000_000;
-/// Longest side of a stored thumbnail.
-pub const THUMB_SIDE: u32 = 320;
 
 /// Decode limits, usually tightened for previews.
 #[derive(Debug, Clone, Copy)]
@@ -434,65 +432,71 @@ pub fn decode_image(path: &Path, limits: DecodeLimits) -> Result<(DecodedImage, 
     Ok((DecodedImage::from_rgba(fitted), meta))
 }
 
-/// Decode and shrink to a thumbnail used by the grid and filmstrip.
-pub fn decode_thumbnail(path: &Path) -> Result<(DecodedImage, PhotoMeta)> {
-    let (image, meta) = decode_image(path, DecodeLimits::default().with_max_side(2048))?;
-    let Some(rgba) = image.to_rgba_image() else {
-        return Err(AppError::Decode(
-            "cannot rebuild thumbnail pixels".to_owned(),
-        ));
-    };
-    let thumb = image::imageops::thumbnail(&rgba, THUMB_SIDE, THUMB_SIDE);
-    Ok((DecodedImage::from_rgba(thumb), meta))
-}
-
-/// Encode RGBA pixels as PNG for the database thumbnail column.
-pub fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
-    if image.pixels.len() != image.width as usize * image.height as usize * 4 {
-        return Err(AppError::Decode(
-            "pixel buffer does not match dimensions".to_owned(),
-        ));
+/// sRGB byte to linear light.
+fn decode_srgb(value: u8) -> f32 {
+    let c = f32::from(value) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
     }
-    let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| AppError::Decode(format!("PNG encode failed: {e}")))?;
-    Ok(out)
 }
 
-/// Box-filtered half size copy.
+/// Linear light to sRGB byte, with a small table to stay fast.
+const ENCODE_STEPS: usize = 2048;
+
+fn encode_table() -> [u8; ENCODE_STEPS] {
+    std::array::from_fn(|index| {
+        let linear = index as f32 / (ENCODE_STEPS - 1) as f32;
+        let encoded = if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+    })
+}
+
+/// Box-filtered half size copy, averaged in linear light.
+///
+/// Averaging sRGB bytes directly darkens the result and shifts colours. Mip
+/// levels are filtered in linear light and encoded back, so downscaled photos
+/// keep the same brightness and hue as the original.
 fn halve(image: &DecodedImage) -> DecodedImage {
     let width = (image.width / 2).max(1);
     let height = (image.height / 2).max(1);
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let to_linear: [f32; 256] = std::array::from_fn(|index| decode_srgb(index as u8));
+    let to_srgb = encode_table();
     for y in 0..height {
         for x in 0..width {
-            let mut sums = [0u32; 4];
-            let mut count = 0u32;
+            let mut sums = [0.0f32; 4];
+            let mut count = 0.0f32;
             for dy in 0..2u32 {
                 for dx in 0..2u32 {
                     let sx = (x * 2 + dx).min(image.width.saturating_sub(1));
                     let sy = (y * 2 + dy).min(image.height.saturating_sub(1));
                     let offset = ((sy * image.width + sx) * 4) as usize;
                     if let Some(sample) = image.pixels.get(offset..offset + 4) {
-                        for (sum, value) in sums.iter_mut().zip(sample) {
-                            *sum += u32::from(*value);
+                        for (sum, value) in sums.iter_mut().zip(sample).take(3) {
+                            *sum += to_linear[*value as usize];
                         }
-                        count += 1;
+                        sums[3] += f32::from(sample[3]) / 255.0;
+                        count += 1.0;
                     }
                 }
             }
-            let count = count.max(1);
+            let count = count.max(1.0);
             let offset = ((y * width + x) * 4) as usize;
-            for (channel, sum) in sums.iter().enumerate() {
+            for (channel, sum) in sums.iter().take(3).enumerate() {
+                let linear = (sum / count).clamp(0.0, 1.0);
+                let index = (linear * (ENCODE_STEPS - 1) as f32).round() as usize;
                 if let Some(slot) = pixels.get_mut(offset + channel) {
-                    *slot = (sum / count).min(255) as u8;
+                    *slot = to_srgb[index.min(ENCODE_STEPS - 1)];
                 }
+            }
+            if let Some(slot) = pixels.get_mut(offset + 3) {
+                *slot = ((sums[3] / count).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
     }
@@ -501,6 +505,32 @@ fn halve(image: &DecodedImage) -> DecodedImage {
         height,
         pixels,
     }
+}
+
+/// Copy one pixel rectangle out of a decoded image.
+///
+/// Returns `None` when the rectangle is empty or outside the image.
+pub fn crop_region(
+    image: &DecodedImage,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+) -> Option<image::RgbaImage> {
+    if width == 0 || height == 0 || left >= image.width || top >= image.height {
+        return None;
+    }
+    let width = width.min(image.width - left);
+    let height = height.min(image.height - top);
+    let row = image.width as usize * 4;
+    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in top..top + height {
+        let start = y as usize * row + left as usize * 4;
+        let end = start + width as usize * 4;
+        let slice = image.pixels.get(start..end)?;
+        data.extend_from_slice(slice);
+    }
+    image::RgbaImage::from_raw(width, height, data)
 }
 
 /// Mip levels below the base image, smallest last.
@@ -519,84 +549,9 @@ pub fn mip_chain(image: &DecodedImage) -> Vec<DecodedImage> {
     levels
 }
 
-/// Decode a PNG thumbnail loaded from SQLite.
-pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
-    if bytes.is_empty() {
-        return Err(AppError::EmptyImage);
-    }
-    let image =
-        image::load_from_memory(bytes).map_err(|e| AppError::Decode(format!("thumbnail: {e}")))?;
-    if image.width() == 0 || image.height() == 0 {
-        return Err(AppError::EmptyImage);
-    }
-    Ok(DecodedImage::from_rgba(image.into_rgba8()))
-}
-
-/// Difference hash (9x8) used to find near-duplicate photos.
-pub fn perceptual_hash(image: &DecodedImage) -> u64 {
-    let Some(rgba) = image.to_rgba_image() else {
-        return 0;
-    };
-    let small = image::imageops::resize(&rgba, 9, 8, FilterType::Triangle);
-    let mut luma = [0u8; 72];
-    for (index, pixel) in small.pixels().enumerate() {
-        let [r, g, b, _] = pixel.0;
-        let value = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b))
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        if let Some(slot) = luma.get_mut(index) {
-            *slot = value;
-        }
-    }
-    let mut hash = 0u64;
-    let mut bit = 0u32;
-    for row in 0..8usize {
-        for col in 0..8usize {
-            let left = luma[row * 9 + col];
-            let right = luma[row * 9 + col + 1];
-            if left > right {
-                hash |= 1u64 << bit;
-            }
-            bit += 1;
-        }
-    }
-    hash
-}
-
-/// Streamed BLAKE3 hash of the file contents, for exact duplicate detection.
-pub fn content_hash(path: &Path) -> Result<String> {
-    let mut file = util::open_file(path).map_err(|e| AppError::io(path, e))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| AppError::io(path, e))?;
-        if read == 0 {
-            break;
-        }
-        if let Some(chunk) = buffer.get(..read) {
-            hasher.update(chunk);
-        }
-    }
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-/// Count bits that differ between two perceptual hashes.
-pub fn hamming(a: u64, b: u64) -> u32 {
-    (a ^ b).count_ones()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-        let image = DecodedImage {
-            width,
-            height,
-            pixels: vec![128; (width * height * 4) as usize],
-        };
-        encode_png(&image).unwrap_or_default()
-    }
 
     #[test]
     fn sniffs_known_magic() {
@@ -633,27 +588,65 @@ mod tests {
     }
 
     #[test]
-    fn png_round_trip() {
-        let bytes = png_bytes(4, 3);
-        assert!(!bytes.is_empty());
-        let decoded = decode_png(&bytes);
-        assert!(decoded.is_ok());
-        if let Ok(decoded) = decoded {
-            assert_eq!((decoded.width, decoded.height), (4, 3));
+    fn crop_region_copies_only_the_selection() {
+        let mut pixels = vec![0u8; 4 * 3 * 4];
+        for y in 0..3usize {
+            for x in 0..4usize {
+                let offset = (y * 4 + x) * 4;
+                pixels[offset] = (x * 10) as u8;
+                pixels[offset + 3] = 255;
+            }
         }
+        let image = DecodedImage {
+            width: 4,
+            height: 3,
+            pixels,
+        };
+        let Some(cropped) = crop_region(&image, 1, 1, 2, 2) else {
+            return;
+        };
+        assert_eq!((cropped.width(), cropped.height()), (2, 2));
+        assert_eq!(cropped.get_pixel(0, 0)[0], 10);
+        assert_eq!(cropped.get_pixel(1, 0)[0], 20);
+        assert_eq!(cropped.get_pixel(0, 1)[0], 10);
     }
 
     #[test]
-    fn hashes_are_stable_and_compare() {
-        let flat = DecodedImage {
-            width: 18,
-            height: 16,
-            pixels: vec![90; 18 * 16 * 4],
+    fn crop_region_clamps_and_rejects_empty() {
+        let image = DecodedImage {
+            width: 2,
+            height: 2,
+            pixels: vec![255; 16],
         };
-        let hash = perceptual_hash(&flat);
-        assert_eq!(hash, perceptual_hash(&flat));
-        assert_eq!(hamming(hash, hash), 0);
-        assert!(hamming(hash, 0) <= 64);
+        assert!(crop_region(&image, 0, 0, 0, 2).is_none());
+        assert!(crop_region(&image, 5, 0, 1, 1).is_none());
+        let Some(partial) = crop_region(&image, 1, 1, 10, 10) else {
+            return;
+        };
+        assert_eq!((partial.width(), partial.height()), (1, 1));
+    }
+
+    #[test]
+    fn mip_average_keeps_linear_brightness() {
+        // Black and white pixels average to mid grey in linear light, which is
+        // about 188 in sRGB, not 128.
+        let mut pixels = Vec::new();
+        for index in 0..4 {
+            let value = if index % 2 == 0 { 255 } else { 0 };
+            pixels.extend_from_slice(&[value, value, value, 255]);
+        }
+        let image = DecodedImage {
+            width: 2,
+            height: 2,
+            pixels,
+        };
+        let levels = mip_chain(&image);
+        let Some(last) = levels.last() else {
+            return;
+        };
+        assert_eq!((last.width, last.height), (1, 1));
+        let grey = last.pixels.first().copied().unwrap_or(0);
+        assert!((180..=195).contains(&grey), "grey was {grey}");
     }
 
     #[test]
@@ -674,10 +667,5 @@ mod tests {
                 .iter()
                 .all(|level| level.pixels.iter().all(|value| *value == 200))
         );
-    }
-
-    #[test]
-    fn empty_buffer_is_an_error() {
-        assert!(decode_png(&[]).is_err());
     }
 }

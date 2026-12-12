@@ -1,8 +1,6 @@
 //! Core data types shared by the database, workers and the UI.
 
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// File extensions PicToRest can try to open. The magic bytes still win at
 /// decode time; this list only drives folder walks.
@@ -67,7 +65,7 @@ pub fn is_ignored_path(path: &Path) -> bool {
 }
 
 /// Format family detected from magic bytes or a verified extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FormatKind {
     Jpeg,
     Png,
@@ -100,7 +98,7 @@ impl FormatKind {
 }
 
 /// Metadata extracted with EXIF, with sane defaults when absent.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PhotoMeta {
     pub width: u32,
     pub height: u32,
@@ -113,48 +111,6 @@ pub struct PhotoMeta {
     pub focal_length: Option<f32>,
     pub taken_at: Option<String>,
     pub format: FormatKind,
-}
-
-impl PhotoMeta {
-    pub fn resolution(&self) -> String {
-        format!("{} x {}", self.width, self.height)
-    }
-}
-
-/// Record produced by the scanner and stored in SQLite.
-#[derive(Debug, Clone)]
-pub struct IndexedPhoto {
-    pub path: PathBuf,
-    pub file_name: String,
-    pub folder: String,
-    pub size_bytes: i64,
-    pub modified_unix: i64,
-    pub meta: PhotoMeta,
-    pub thumb_png: Vec<u8>,
-    pub perceptual_hash: u64,
-    pub content_hash: String,
-}
-
-/// A photo row loaded from SQLite, ready for the UI.
-#[derive(Debug, Clone)]
-pub struct PhotoEntry {
-    pub id: i64,
-    pub path: PathBuf,
-    pub file_name: String,
-    pub folder: String,
-    pub size_bytes: i64,
-    pub meta: PhotoMeta,
-    pub perceptual_hash: u64,
-    pub content_hash: String,
-    pub thumb_png: Vec<u8>,
-    pub recipe: crate::edit::EditRecipe,
-}
-
-impl PhotoEntry {
-    /// Stable key for CPU/GPU caches.
-    pub fn cache_key(&self) -> u64 {
-        u64::try_from(self.id).unwrap_or(0)
-    }
 }
 
 #[cfg(test)]

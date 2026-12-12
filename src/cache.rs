@@ -99,15 +99,10 @@ where
 
     /// Insert a weighted value. Returns the evicted values, newest last.
     pub fn insert(&mut self, key: K, value: V, weight: usize) -> Vec<(K, V)> {
-        let mut evicted = self
-            .remove(&key)
-            .into_iter()
-            .collect::<Vec<V>>()
-            .into_iter()
-            .map(|v| (key.clone(), v))
-            .collect::<Vec<(K, V)>>();
-        // The entry was replaced, not evicted: do not report it twice.
-        evicted.clear();
+        // Replacing an entry drops the old value and its weight, but it is not
+        // an eviction, so it is not reported to the caller.
+        let _ = self.remove(&key);
+        let mut evicted: Vec<(K, V)> = Vec::new();
         let stamp = self.next_stamp();
         self.used = self.used.saturating_add(weight);
         self.entries.insert(key.clone(), (value, stamp, weight));
@@ -117,13 +112,13 @@ where
                 // Keep at least one item so callers can still show something.
                 break;
             }
-            let Some((_, oldest)) = self.order.iter().next().cloned() else {
+            let Some((stamp, oldest)) = self.order.iter().next().cloned() else {
                 break;
             };
             if let Some(value) = self.remove(&oldest) {
                 evicted.push((oldest, value));
             } else {
-                self.order.remove(&(self.stamp, oldest));
+                self.order.remove(&(stamp, oldest));
             }
         }
         evicted

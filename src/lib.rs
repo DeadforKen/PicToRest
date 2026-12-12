@@ -10,6 +10,7 @@ pub mod renderer;
 pub mod scanner;
 pub mod scene;
 pub mod text;
+pub mod trash;
 pub mod util;
 
 pub use error::{AppError, Context, Result};

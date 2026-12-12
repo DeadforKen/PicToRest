@@ -6,6 +6,7 @@ El archivo original nunca se modifica.
 ## Instalar
 
 1. Descarga `PicToRest-<version>-setup.exe` desde la página de Releases.
+   También hay un ZIP portable con el `.exe` y el README, sin instalación.
 2. Ejecuta el instalador y sigue los pasos.
 3. Abre PicToRest desde el menú Inicio.
 
@@ -18,15 +19,31 @@ DirectX 12.
 
 ## Usar
 
-- Arrastra una foto a la ventana, o pulsa **Abrir** (o la tecla `O`).
-- `←` `→` `↑` `↓` o espacio: foto anterior o siguiente.
-- Rueda del ratón o `+` `-`: zoom.
+- Arrastra una foto o una carpeta a la ventana. Mientras arrastras, la ventana se marca con un borde azul y el aviso "Suelta para abrir".
+- Pulsa **Abrir**, la tecla `O`, o `Enter` cuando la ventana está vacía.
+- Si el archivo no tiene extensión, la app mira su contenido antes de abrirlo.
+- Si abres una sola foto, la app carga también las demás fotos de esa carpeta. Las flechas pasan de una a otra.
+- El contador del pie (`3 / 12`) solo aparece cuando hay más de una foto.
+- El título de la ventana muestra el nombre de la foto abierta.
+- `←` `→` `↑` `↓` o espacio: foto anterior o siguiente. También sirven los botones `<` y `>` a los lados.
+- `P`: presentación automática, una foto cada 4 segundos. `P` otra vez pausa.
+- El pie muestra `▶` mientras la presentación está activa.
+- Rueda del ratón o `+` `-`: acercar y alejar. Puedes bajar hasta el 10 % del tamaño ajustado para ver la foto más pequeña, centrada y sin moverse.
 - Arrastrar: mover la foto. Siempre queda una parte visible.
 - Doble clic: ajustar a la ventana o tamaño real.
-- `F`: ajustar. `1`: tamaño real.
-- `I`: datos del archivo (cámara, ISO, fecha).
+- `F`: ajustar a la ventana.
+- `1`: tamaño real. `2`: 200 %.
+- `C`: recortar. Arrastra sobre la foto, `Enter` guarda una copia y `Esc` cancela. El original no cambia.
+- `Supr`: mueve la foto a la papelera de Windows, después de pedir confirmación.
+- `I`: datos del archivo: tamaño, carpeta, cámara, ISO y fecha.
 - `H` o `F1`: ayuda. `F11`: pantalla completa.
 - `Esc`: sale de pantalla completa o cierra la app.
+
+## Formatos
+
+JPEG, PNG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, PNM, HDR y RAW de cámara
+(DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW).
+AVIF y HEIF muestran un aviso claro: este build no incluye su códec.
 
 También puedes abrir un archivo o una carpeta desde la línea de comandos:
 

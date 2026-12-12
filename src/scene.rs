@@ -112,7 +112,7 @@ pub mod theme {
     pub const ACCENT: [f32; 4] = [0.105, 0.560, 1.0, 1.0];
     pub const ACCENT_DIM: [f32; 4] = [0.105, 0.560, 1.0, 0.30];
     pub const TEXT: [f32; 4] = [0.980, 0.984, 0.992, 1.0];
-    pub const TEXT_DIM: [f32; 4] = [0.620, 0.647, 0.690, 1.0];
+    pub const TEXT_DIM: [f32; 4] = [0.667, 0.694, 0.737, 1.0];
     pub const DANGER: [f32; 4] = [0.960, 0.360, 0.360, 1.0];
     pub const SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.45];
 }

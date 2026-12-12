@@ -7,25 +7,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Theme, Window, WindowId};
 
 use crate::cache::LruCache;
 use crate::decoder::{self, DecodeLimits, DecodedImage};
 use crate::edit::EditRecipe;
 use crate::error::Result;
-use crate::model::{PhotoMeta, SUPPORTED_EXTENSIONS};
+use crate::model::{FormatKind, PhotoMeta, SUPPORTED_EXTENSIONS, is_supported_extension};
 use crate::renderer::{self, Renderer};
+use crate::scanner;
 use crate::scene::{ImageDraw, Scene, ndc_rect, theme};
 use crate::text;
+use crate::trash;
 use crate::util;
 
 /// Longest side decoded for the screen, before GPU limits.
@@ -40,6 +43,12 @@ const FOOTER: f32 = 38.0;
 const FADE: f32 = 0.22;
 /// Corner radius of floating surfaces, in pixels.
 const RADIUS: f32 = 10.0;
+/// Smallest zoom, as a fraction of the fit size.
+const MIN_ZOOM: f32 = 0.1;
+/// Largest zoom, as a multiple of the fit size.
+const MAX_ZOOM: f32 = 32.0;
+/// Seconds each photo stays on screen during a slideshow.
+const SLIDE: f32 = 4.0;
 
 /// Events posted by the loader thread.
 #[derive(Debug)]
@@ -48,6 +57,8 @@ pub enum UserEvent {
         key: u64,
         result: std::result::Result<(DecodedImage, Vec<DecodedImage>, PhotoMeta), String>,
     },
+    /// A queued decode was dropped because the user moved on.
+    Discarded { key: u64 },
 }
 
 /// One decode job.
@@ -57,12 +68,21 @@ struct LoadJob {
     limits: DecodeLimits,
 }
 
-fn spawn_loader(proxy: EventLoopProxy<UserEvent>) -> (Sender<LoadJob>, Option<JoinHandle<()>>) {
+fn spawn_loader(
+    proxy: EventLoopProxy<UserEvent>,
+    wanted: Arc<AtomicI64>,
+) -> (Sender<LoadJob>, Option<JoinHandle<()>>) {
     let (tx, rx) = crossbeam_channel::unbounded::<LoadJob>();
     let handle = std::thread::Builder::new()
         .name("pictorest-loader".to_owned())
         .spawn(move || {
             while let Ok(job) = rx.recv() {
+                // Skip work for photos the user already left behind.
+                let current = wanted.load(Ordering::Relaxed);
+                if (job.key as i64 - current).abs() > 1 {
+                    let _ = proxy.send_event(UserEvent::Discarded { key: job.key });
+                    continue;
+                }
                 let result = decoder::decode_image(&job.path, job.limits)
                     .map(|(image, meta)| {
                         let mips = decoder::mip_chain(&image);
@@ -89,8 +109,30 @@ fn spawn_loader(proxy: EventLoopProxy<UserEvent>) -> (Sender<LoadJob>, Option<Jo
 /// At least 30% of the smaller side stays visible, so the photo can always be
 /// grabbed again.
 fn pan_limit(draw: f32, area: f32) -> f32 {
+    // A photo that already fits stays centered and does not move.
+    if draw <= area {
+        return 0.0;
+    }
     let keep = draw.min(area) * 0.30;
     ((draw + area) * 0.5 - keep).max(0.0)
+}
+
+/// Keep every zoom inside the allowed range, even after many steps.
+fn clamp_zoom(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
+    rect[2] > 0.0
+        && rect[3] > 0.0
+        && x >= rect[0]
+        && x <= rect[0] + rect[2]
+        && y >= rect[1]
+        && y <= rect[1] + rect[3]
 }
 
 fn fit_size(src_w: f32, src_h: f32, box_w: f32, box_h: f32) -> (f32, f32) {
@@ -117,12 +159,17 @@ pub struct App {
     failed: HashMap<u64, String>,
     keep: Vec<u64>,
     load_tx: Sender<LoadJob>,
+    wanted: Arc<AtomicI64>,
     _loader: Option<JoinHandle<()>>,
     zoom: f32,
     target_zoom: f32,
     pan: (f32, f32),
     target_pan: (f32, f32),
     rect: [f32; 4],
+    image_rect: [f32; 4],
+    crop_mode: bool,
+    crop_start: Option<(f32, f32)>,
+    crop_rect: Option<[f32; 4]>,
     drag: Option<((f32, f32), (f32, f32))>,
     notice: Option<(String, Instant)>,
     cursor: (f32, f32),
@@ -134,16 +181,38 @@ pub struct App {
     fullscreen: bool,
     last_click: Option<Instant>,
     open_button: [f32; 4],
+    open_hover: bool,
+    drop_hover: bool,
+    visible: bool,
+    playing: bool,
+    slide_at: Option<Instant>,
+    nav_prev: [f32; 4],
+    nav_next: [f32; 4],
 }
 
 impl App {
     /// Build the viewer with a ready list of image files.
     pub fn new(images: Vec<PathBuf>, proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
-        let (load_tx, loader) = spawn_loader(proxy);
+        // A single file from the command line or Explorer: load its folder, so
+        // the arrow keys can move between the photos that sit next to it.
+        let mut images = images;
+        let mut index = 0usize;
+        if images.len() == 1 {
+            if let Some(single) = images.first().cloned() {
+                let mut group = scanner::siblings(&single);
+                if !group.contains(&single) {
+                    group.push(single.clone());
+                }
+                index = group.iter().position(|path| *path == single).unwrap_or(0);
+                images = group;
+            }
+        }
+        let wanted = Arc::new(AtomicI64::new(index as i64));
+        let (load_tx, loader) = spawn_loader(proxy, Arc::clone(&wanted));
         let now = Instant::now();
         Ok(Self {
             images,
-            index: 0,
+            index,
             scene: Scene::default(),
             size: (1280.0, 800.0),
             window: None,
@@ -156,12 +225,17 @@ impl App {
             failed: HashMap::new(),
             keep: Vec::new(),
             load_tx,
+            wanted,
             _loader: loader,
             zoom: 1.0,
             target_zoom: 1.0,
             pan: (0.0, 0.0),
             target_pan: (0.0, 0.0),
             rect: [0.0; 4],
+            image_rect: [0.0; 4],
+            crop_mode: false,
+            crop_start: None,
+            crop_rect: None,
             drag: None,
             notice: None,
             cursor: (0.0, 0.0),
@@ -173,6 +247,13 @@ impl App {
             fullscreen: false,
             last_click: None,
             open_button: [0.0; 4],
+            open_hover: false,
+            drop_hover: false,
+            visible: false,
+            playing: false,
+            slide_at: None,
+            nav_prev: [0.0; 4],
+            nav_next: [0.0; 4],
         })
     }
 
@@ -245,9 +326,36 @@ impl App {
             return;
         }
         self.index = index.min(self.images.len() - 1);
+        self.wanted.store(self.index as i64, Ordering::Relaxed);
+        if self.playing {
+            self.slide_at = Some(Instant::now() + Duration::from_secs_f32(SLIDE));
+        }
+        // Try again on a photo that failed before, in case the file changed.
+        self.failed.remove(&(self.index as u64));
         self.reset_view();
+        self.cancel_crop();
         self.shown_at = Instant::now();
         self.last_click = None;
+        self.update_title();
+    }
+
+    /// Window title: the current file name, or the plain app name.
+    fn update_title(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let title = self
+            .images
+            .get(self.index)
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("{name} - PicToRest")
+            })
+            .unwrap_or_else(|| "PicToRest".to_owned());
+        window.set_title(&title);
     }
 
     fn step(&mut self, delta: isize) {
@@ -260,24 +368,69 @@ impl App {
     }
 
     fn open_dropped(&mut self, path: PathBuf) {
-        let supported = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| {
-                SUPPORTED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-            })
-            .unwrap_or(false);
+        if path.is_dir() {
+            let cancel = AtomicBool::new(false);
+            let mut files = scanner::collect_files(std::slice::from_ref(&path), &cancel);
+            files.sort();
+            if files.is_empty() {
+                self.set_notice("esa carpeta no tiene fotos");
+                return;
+            }
+            let start = self.images.len();
+            for file in files {
+                if !self.images.contains(&file) {
+                    self.images.push(file);
+                }
+            }
+            self.show(start);
+            return;
+        }
+        // A known extension or real image bytes both count.
+        let supported =
+            is_supported_extension(&path) || decoder::detect_format(&path) != FormatKind::Unknown;
         if !supported {
             self.set_notice("ese archivo no parece una imagen");
             return;
         }
-        match self.images.iter().position(|known| *known == path) {
-            Some(position) => self.show(position),
-            None => {
-                self.images.push(path);
-                let last = self.images.len() - 1;
-                self.show(last);
+        self.add_opened(vec![path]);
+    }
+
+    /// Add opened files. One file also brings the photos of its folder, so the
+    /// arrows work right away; several files are added as they are.
+    fn add_opened(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() > 1 {
+            let start = self.images.len();
+            for path in paths {
+                if !self.images.contains(&path) {
+                    self.images.push(path);
+                }
             }
+            if self.images.len() > start {
+                self.show(start);
+            }
+            return;
+        }
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        if let Some(position) = self.images.iter().position(|known| *known == path) {
+            self.show(position);
+            return;
+        }
+        let mut group = scanner::siblings(&path);
+        if !group.contains(&path) {
+            group.push(path.clone());
+        }
+        for file in group {
+            if !self.images.contains(&file) {
+                self.images.push(file);
+            }
+        }
+        if let Some(position) = self.images.iter().position(|known| *known == path) {
+            self.show(position);
         }
     }
 
@@ -321,10 +474,19 @@ impl App {
                 self.metas.insert(key, meta);
                 let weight = image.byte_len();
                 let _ = self.cpu.insert(key, image, weight);
+                let current = key == self.current_key();
                 if let Some(renderer) = self.renderer.as_mut() {
-                    if let Some(pixels) = self.cpu.peek(&key) {
-                        if let Err(error) = renderer.upload(key, pixels, &mips) {
-                            self.failed.insert(key, error.user_message());
+                    // A big photo can use the whole budget. Do not push a
+                    // neighbour over it: it would be evicted and uploaded
+                    // again on every frame.
+                    let needed = weight.saturating_add(weight / 3);
+                    let room =
+                        renderer.used_bytes().saturating_add(needed) <= renderer::gpu_budget();
+                    if current || room {
+                        if let Some(pixels) = self.cpu.peek(&key) {
+                            if let Err(error) = renderer.upload(key, pixels, &mips) {
+                                self.failed.insert(key, error.user_message());
+                            }
                         }
                     }
                 }
@@ -345,9 +507,13 @@ impl App {
         if let Key::Named(named) = key {
             match named {
                 NamedKey::Escape => {
-                    if self.help || self.info {
+                    if self.crop_mode {
+                        self.cancel_crop();
+                    } else if self.help || self.info {
                         self.help = false;
                         self.info = false;
+                    } else if self.playing {
+                        self.toggle_playback();
                     } else if self.fullscreen {
                         self.toggle_fullscreen();
                     } else {
@@ -362,6 +528,9 @@ impl App {
                 | NamedKey::ArrowDown
                 | NamedKey::PageDown
                 | NamedKey::Space => self.step(1),
+                NamedKey::Enter if self.crop_mode => self.export_crop(),
+                NamedKey::Enter if self.images.is_empty() => self.open_dialog(),
+                NamedKey::Delete if !self.images.is_empty() => self.delete_current(),
                 NamedKey::Home => self.show(0),
                 NamedKey::End => {
                     let last = self.images.len().saturating_sub(1);
@@ -380,9 +549,16 @@ impl App {
         match first {
             'q' => event_loop.exit(),
             'o' => self.open_dialog(),
+            ' ' if self.images.is_empty() => self.open_dialog(),
+            'c' if !self.images.is_empty() => self.toggle_crop(),
+            '2' => {
+                let center = (self.size.0 * 0.5, self.size.1 * 0.5);
+                self.zoom_to(center, 200.0);
+            }
             'h' => self.help = !self.help,
             'i' => self.info = !self.info,
-            'f' => {
+            'p' if !self.images.is_empty() => self.toggle_playback(),
+            'f' if !self.crop_mode => {
                 self.target_zoom = 1.0;
                 self.target_pan = (0.0, 0.0);
             }
@@ -416,6 +592,183 @@ impl App {
         self.font_scale = scale;
     }
 
+    fn set_cursor_icon(&self, icon: CursorIcon) {
+        if let Some(window) = &self.window {
+            window.set_cursor(icon);
+        }
+    }
+
+    /// Leave crop mode and forget the selection.
+    fn cancel_crop(&mut self) {
+        if !self.crop_mode && self.crop_rect.is_none() && self.crop_start.is_none() {
+            return;
+        }
+        self.crop_mode = false;
+        self.crop_rect = None;
+        self.crop_start = None;
+        self.set_cursor_icon(CursorIcon::Default);
+    }
+
+    fn toggle_crop(&mut self) {
+        self.crop_mode = !self.crop_mode;
+        self.crop_rect = None;
+        self.crop_start = None;
+        self.set_cursor_icon(if self.crop_mode {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        });
+        if self.crop_mode {
+            self.set_notice("arrastra para recortar   enter guarda una copia   esc cancela");
+        }
+    }
+
+    /// Save the selected region as a new file. The original is untouched.
+    fn export_crop(&mut self) {
+        let Some(rect) = self.crop_rect else {
+            self.set_notice("arrastra sobre la foto para elegir el recorte");
+            return;
+        };
+        let key = self.current_key();
+        let Some(path) = self.images.get(self.index).cloned() else {
+            return;
+        };
+        let view = self.image_rect;
+        if view[2] <= 1.0 || view[3] <= 1.0 {
+            return;
+        }
+        let Some(source) = self.cpu.peek(&key) else {
+            self.set_notice("la foto aun se esta cargando");
+            return;
+        };
+        let (src_w, src_h) = (source.width as f32, source.height as f32);
+        let fx = |value: f32| ((value - view[0]) / view[2]).clamp(0.0, 1.0);
+        let fy = |value: f32| ((value - view[1]) / view[3]).clamp(0.0, 1.0);
+        let left = (fx(rect[0]) * src_w).round() as u32;
+        let top = (fy(rect[1]) * src_h).round() as u32;
+        let right = (fx(rect[0] + rect[2]) * src_w).round() as u32;
+        let bottom = (fy(rect[1] + rect[3]) * src_h).round() as u32;
+        let crop_w = right.saturating_sub(left);
+        let crop_h = bottom.saturating_sub(top);
+        if crop_w < 4 || crop_h < 4 {
+            self.set_notice("el recorte es demasiado pequeno; arrastra mas");
+            return;
+        }
+        let stem = path
+            .file_stem()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "foto".to_owned());
+        let Some(target) = rfd::FileDialog::new()
+            .set_title("Guardar recorte")
+            .set_file_name(format!("{stem}-recorte.png"))
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .save_file()
+        else {
+            return;
+        };
+        // Copy only the selected rows, never the whole photo.
+        let buffer = match decoder::crop_region(source, left, top, crop_w, crop_h) {
+            Some(buffer) => buffer,
+            None => {
+                self.set_notice("no se pudo preparar el recorte");
+                return;
+            }
+        };
+        // A name without extension must still save as a real PNG.
+        let target = match target.extension() {
+            Some(_) => target,
+            None => target.with_extension("png"),
+        };
+        let extension = target
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let dynamic = if extension == "jpg" || extension == "jpeg" {
+            image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(buffer).to_rgb8())
+        } else {
+            image::DynamicImage::ImageRgba8(buffer)
+        };
+        match dynamic.save(&target) {
+            Ok(()) => {
+                self.crop_mode = false;
+                self.crop_rect = None;
+                self.set_cursor_icon(CursorIcon::Default);
+                self.set_notice(format!("recorte guardado en {}", target.display()));
+            }
+            Err(error) => self.set_notice(format!("no se pudo guardar el recorte: {error}")),
+        }
+    }
+
+    /// Ask first, then move the current photo to the Recycle Bin.
+    fn delete_current(&mut self) {
+        let Some(path) = self.images.get(self.index).cloned() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let answer = rfd::MessageDialog::new()
+            .set_title("Mover a la papelera")
+            .set_description(format!("Mover \"{name}\" a la papelera?"))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        match trash::delete(&path) {
+            Ok(()) => {
+                self.images.remove(self.index);
+                self.reset_caches();
+                if self.images.is_empty() {
+                    self.index = 0;
+                    self.cancel_crop();
+                    self.wanted.store(0, Ordering::Relaxed);
+                    self.update_title();
+                } else {
+                    let next = self.index.min(self.images.len() - 1);
+                    self.show(next);
+                }
+                self.set_notice(format!("{name} esta en la papelera"));
+            }
+            Err(error) => self.set_notice(error.user_message()),
+        }
+    }
+
+    /// Index keys shifted, so drop every decoded and uploaded photo.
+    fn reset_caches(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_images();
+        }
+        let _ = self.cpu.clear();
+        self.metas.clear();
+        self.pending.clear();
+        self.failed.clear();
+        self.keep.clear();
+    }
+
+    /// Play or pause the slideshow. Needs more than one photo.
+    fn toggle_playback(&mut self) {
+        if self.images.len() < 2 {
+            self.set_notice("abre una carpeta con varias fotos para la presentacion");
+            return;
+        }
+        self.playing = !self.playing;
+        self.slide_at = if self.playing {
+            Some(Instant::now() + Duration::from_secs_f32(SLIDE))
+        } else {
+            None
+        };
+        if self.playing {
+            self.set_notice("presentacion activada   p para pausar");
+        } else {
+            self.set_notice("presentacion en pausa");
+        }
+    }
+
     fn toggle_fullscreen(&mut self) {
         let Some(window) = self.window.as_ref() else {
             return;
@@ -429,8 +782,12 @@ impl App {
     }
 
     fn zoom_at(&mut self, anchor: (f32, f32), factor: f32) {
+        // Zooming would move the photo under the crop selection.
+        if self.crop_mode {
+            return;
+        }
         let old = self.target_zoom.max(0.0001);
-        let new = (old * factor).clamp(1.0, 32.0);
+        let new = clamp_zoom(old * factor);
         if (new - old).abs() < 1e-4 {
             return;
         }
@@ -498,19 +855,24 @@ impl App {
         } else {
             let key = self.current_key();
             self.ensure(self.index);
-            if self.index > 0 {
-                self.ensure(self.index - 1);
-            }
-            if self.index + 1 < self.images.len() {
-                self.ensure(self.index + 1);
-            }
-            // Keep the prefetched neighbours on the GPU as well.
+            // Two photos must fit in the GPU budget, or the neighbour would be
+            // evicted and uploaded again on every frame.
+            let current_bytes = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.image_bytes(key))
+                .unwrap_or(0);
+            let prefetch = current_bytes.saturating_mul(2) <= renderer::gpu_budget();
             self.keep.push(key);
-            if self.index > 0 {
-                self.keep.push((self.index - 1) as u64);
-            }
-            if self.index + 1 < self.images.len() {
-                self.keep.push((self.index + 1) as u64);
+            if prefetch {
+                if self.index > 0 {
+                    self.ensure(self.index - 1);
+                    self.keep.push((self.index - 1) as u64);
+                }
+                if self.index + 1 < self.images.len() {
+                    self.ensure(self.index + 1);
+                    self.keep.push((self.index + 1) as u64);
+                }
             }
 
             let area = self.image_area();
@@ -526,26 +888,33 @@ impl App {
             }
 
             if !placed {
-                let message = match self.failed.get(&key) {
-                    Some(error) => error.as_str(),
-                    None => "Cargando",
-                };
-                let phase = (self.started.elapsed().as_millis() / 280 % 4) as usize;
-                let dots = ".".repeat(phase);
-                let text_value = format!("{message}{dots}");
-                let text_w = painter.text_width(&text_value);
-                painter.text(
-                    (self.size.0 - text_w) * 0.5,
-                    self.size.1 * 0.5 - painter.line_height() * 0.5,
-                    theme::TEXT_DIM,
-                    &text_value,
-                );
+                let line = painter.line_height();
+                self.draw_status_text(&mut painter, key);
+                if self.failed.contains_key(&key) {
+                    let hint = "pulsa una flecha para cambiar de foto";
+                    let hint_w = painter.text_width(hint);
+                    painter.text(
+                        (self.size.0 - hint_w) * 0.5,
+                        self.size.1 * 0.5 + line * 0.8,
+                        theme::TEXT_DIM,
+                        hint,
+                    );
+                }
             }
 
+            if self.crop_mode {
+                self.draw_crop(&mut painter);
+            } else if !self.help {
+                self.draw_nav(&mut painter);
+            }
             self.draw_footer(&mut painter);
             if self.info {
                 self.draw_info(&mut painter);
             }
+        }
+        self.draw_toast(&mut painter);
+        if self.drop_hover {
+            self.draw_drop_hint(&mut painter);
         }
         if self.help {
             self.draw_help(&mut painter);
@@ -562,20 +931,189 @@ impl App {
         }
     }
 
+    /// Centred loading text or decode error, with the file name.
+    fn draw_status_text(&mut self, painter: &mut Painter, key: u64) {
+        let name = self
+            .images
+            .get(self.index)
+            .and_then(|path| {
+                path.file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let text = match self.failed.get(&key) {
+            Some(error) => format!("No se pudo abrir {name}: {error}"),
+            None => {
+                let phase = (self.started.elapsed().as_millis() / 280 % 4) as usize;
+                let dots = ".".repeat(phase);
+                format!("Abriendo {name}{dots}")
+            }
+        };
+        let width = painter.text_width(&text);
+        painter.text(
+            (self.size.0 - width) * 0.5,
+            self.size.1 * 0.5 - painter.line_height() * 0.5,
+            theme::TEXT_DIM,
+            &text,
+        );
+    }
+
+    /// Dim the photo outside the selection and mark its border.
+    fn draw_crop(&mut self, painter: &mut Painter) {
+        let image = self.image_rect;
+        if image[2] <= 1.0 || image[3] <= 1.0 {
+            return;
+        }
+        let Some(rect) = self.crop_rect else {
+            let hint = "arrastra para recortar";
+            let width = painter.text_width(hint);
+            painter.text(
+                (self.size.0 - width) * 0.5,
+                self.size.1 - FOOTER - painter.line_height() - 22.0,
+                theme::TEXT_DIM,
+                hint,
+            );
+            return;
+        };
+        let [x, y, w, h] = rect;
+        let shade = [0.0, 0.0, 0.0, 0.55];
+        painter.quad(image[0], image[1], image[2], (y - image[1]).max(0.0), shade);
+        painter.quad(
+            image[0],
+            y + h,
+            image[2],
+            (image[1] + image[3] - y - h).max(0.0),
+            shade,
+        );
+        painter.quad(image[0], y, (x - image[0]).max(0.0), h, shade);
+        painter.quad(x + w, y, (image[0] + image[2] - x - w).max(0.0), h, shade);
+        let edge = 2.0;
+        painter.quad(x, y, w, edge, theme::ACCENT);
+        painter.quad(x, y + h - edge, w, edge, theme::ACCENT);
+        painter.quad(x, y, edge, h, theme::ACCENT);
+        painter.quad(x + w - edge, y, edge, h, theme::ACCENT);
+        let hint = "enter guarda una copia   esc cancela";
+        let width = painter.text_width(hint);
+        painter.text(
+            (self.size.0 - width) * 0.5,
+            self.size.1 - FOOTER - painter.line_height() - 22.0,
+            theme::TEXT,
+            hint,
+        );
+    }
+
+    /// Round previous and next buttons, shown when more than one photo is open.
+    fn draw_nav(&mut self, painter: &mut Painter) {
+        self.nav_prev = [0.0; 4];
+        self.nav_next = [0.0; 4];
+        if self.images.len() < 2 {
+            return;
+        }
+        let area = self.image_area();
+        let size = 40.0;
+        let y = area[1] + area[3] * 0.5 - size * 0.5;
+        let left = [area[0] + 8.0, y, size, size];
+        let right = [area[0] + area[2] - size - 8.0, y, size, size];
+        for (rect, glyph, previous) in [(left, "<", true), (right, ">", false)] {
+            let hover = inside(rect, self.cursor.0, self.cursor.1);
+            let fill = if hover {
+                theme::PANEL_SOFT
+            } else {
+                [0.031, 0.033, 0.037, 0.68]
+            };
+            painter.rounded(rect[0], rect[1], rect[2], rect[3], size * 0.5, fill);
+            let glyph_w = painter.text_width(glyph);
+            painter.text(
+                rect[0] + (size - glyph_w) * 0.5,
+                rect[1] + painter.vertical_padding(size),
+                if hover { theme::TEXT } else { theme::TEXT_DIM },
+                glyph,
+            );
+            if previous {
+                self.nav_prev = rect;
+            } else {
+                self.nav_next = rect;
+            }
+        }
+    }
+
+    /// Short message near the bottom, visible with or without photos.
+    fn draw_toast(&mut self, painter: &mut Painter) {
+        let Some(text) = self.notice_text().map(|value| value.to_owned()) else {
+            return;
+        };
+        let line = painter.line_height();
+        let width = painter.text_width(&text) + 36.0;
+        let height = line + 20.0;
+        let x = (self.size.0 - width) * 0.5;
+        let bottom = if self.images.is_empty() {
+            24.0
+        } else {
+            FOOTER + 18.0
+        };
+        let y = self.size.1 - height - bottom;
+        painter.panel(x, y, width, height);
+        painter.text(x + 18.0, y + 10.0, theme::TEXT, &text);
+    }
+
+    /// Accent border and label while a file is dragged over the window.
+    fn draw_drop_hint(&mut self, painter: &mut Painter) {
+        let width = self.size.0;
+        let height = self.size.1;
+        let edge = 3.0;
+        painter.quad(0.0, 0.0, width, edge, theme::ACCENT);
+        painter.quad(0.0, height - edge, width, edge, theme::ACCENT);
+        painter.quad(0.0, 0.0, edge, height, theme::ACCENT);
+        painter.quad(width - edge, 0.0, edge, height, theme::ACCENT);
+        let label = "Suelta para abrir";
+        let label_w = painter.text_width(label);
+        let box_w = label_w + 40.0;
+        let box_h = painter.line_height() + 22.0;
+        let x = (width - box_w) * 0.5;
+        let y = (height - box_h) * 0.5;
+        painter.panel(x, y, box_w, box_h);
+        painter.text(
+            x + 20.0,
+            y + painter.vertical_padding(box_h),
+            theme::TEXT,
+            label,
+        );
+    }
+
     /// Empty state: a short hint and one round "Abrir" button.
     fn draw_empty(&mut self, painter: &mut Painter) {
         let width = self.size.0;
         let height = self.size.1;
+        let line = painter.line_height();
+        let brand = "PicToRest";
+        let brand_w = painter.text_width(brand);
+        let top = height * 0.40;
+        painter.text(
+            (width - brand_w) * 0.5,
+            top - line * 1.9,
+            theme::TEXT,
+            brand,
+        );
         let title = "Arrastra una foto aqui";
         let title_w = painter.text_width(title);
-        let line = painter.line_height();
-        let top = height * 0.40;
         painter.text((width - title_w) * 0.5, top, theme::TEXT_DIM, title);
         let button_w = 136.0;
         let button_h = 44.0;
         let x = (width - button_w) * 0.5;
         let y = top + line + 24.0;
-        painter.panel(x, y, button_w, button_h);
+        if self.open_hover {
+            painter.rounded(
+                x - 1.0,
+                y - 1.0,
+                button_w + 2.0,
+                button_h + 2.0,
+                RADIUS + 1.0,
+                theme::ACCENT,
+            );
+            painter.rounded(x, y, button_w, button_h, RADIUS, theme::PANEL_SOFT);
+        } else {
+            painter.panel(x, y, button_w, button_h);
+        }
         let label = "Abrir";
         let label_w = painter.text_width(label);
         painter.text(
@@ -585,7 +1123,7 @@ impl App {
             label,
         );
         self.open_button = [x, y, button_w, button_h];
-        let hint = "o pulsa O";
+        let hint = "o pulsa O   tambien puedes soltar una carpeta";
         let hint_w = painter.text_width(hint);
         painter.text(
             (width - hint_w) * 0.5,
@@ -604,18 +1142,7 @@ impl App {
         else {
             return;
         };
-        if files.is_empty() {
-            return;
-        }
-        let start = self.images.len();
-        for path in files {
-            if !self.images.contains(&path) {
-                self.images.push(path);
-            }
-        }
-        if self.images.len() > start {
-            self.show(start);
-        }
+        self.add_opened(files);
     }
 
     fn place_image(
@@ -655,6 +1182,7 @@ impl App {
             cy + draw_h * 0.5,
         ];
         self.rect = rect;
+        self.image_rect = [rect[0], rect[1], draw_w, draw_h];
         painter.quad(
             rect[0] + 5.0,
             rect[1] + 16.0,
@@ -702,21 +1230,20 @@ impl App {
         } else {
             String::new()
         };
-        let counter = format!("{} / {}{}", self.index + 1, self.images.len(), zoom);
-        let width = painter.text_width(&counter);
-        painter.text(
-            self.size.0 - 18.0 - width,
-            top + padding,
-            theme::TEXT_DIM,
-            &counter,
-        );
-        if let Some(text) = self.notice_text() {
-            let width = painter.text_width(text);
+        // Only show a position when there is another photo to move to.
+        let counter = if self.images.len() > 1 {
+            let play = if self.playing { "> " } else { "" };
+            format!("{play}{} / {}{}", self.index + 1, self.images.len(), zoom)
+        } else {
+            zoom.trim_start().to_owned()
+        };
+        if !counter.is_empty() {
+            let width = painter.text_width(&counter);
             painter.text(
-                (self.size.0 - width) * 0.5,
+                self.size.0 - 18.0 - width,
                 top + padding,
-                theme::ACCENT,
-                text,
+                theme::TEXT_DIM,
+                &counter,
             );
         }
     }
@@ -758,6 +1285,19 @@ impl App {
         if let Some(lens) = &meta.lens {
             lines.push(util::ellipsize(lens, 54));
         }
+        if let Some(path) = self.images.get(self.index) {
+            let folder = path
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default();
+            if let Ok(meta) = std::fs::metadata(path) {
+                lines.push(format!(
+                    "{}   {}",
+                    util::format_bytes(meta.len()),
+                    util::ellipsize(&folder, 52)
+                ));
+            }
+        }
         let line_height = painter.line_height();
         let widest = lines
             .iter()
@@ -784,11 +1324,14 @@ impl App {
         let lines = [
             ("Flechas", "foto anterior / siguiente"),
             ("F", "ajustar a la ventana"),
-            ("1", "tamano real"),
-            ("+ / -", "zoom"),
+            ("1 / 2", "tamano real / 200 %"),
+            ("+ / -", "acercar / alejar"),
             ("Arrastrar", "mover con zoom"),
             ("I", "datos del archivo"),
             ("O", "abrir una foto"),
+            ("C", "recortar y guardar copia"),
+            ("P", "presentacion"),
+            ("Supr", "mover a la papelera"),
             ("F11", "pantalla completa"),
             ("Esc", "cerrar"),
         ];
@@ -799,11 +1342,18 @@ impl App {
         let y = (self.size.1 - panel_h) * 0.5;
         painter.quad(0.0, 0.0, self.size.0, self.size.1, [0.0, 0.0, 0.0, 0.45]);
         painter.panel(x, y, panel_w, panel_h);
-        painter.text(x + 24.0, y + 18.0, theme::TEXT, "Atajos");
+        painter.text(x + 24.0, y + 18.0, theme::TEXT, "PicToRest   atajos");
+        let key_column = x
+            + 24.0
+            + lines
+                .iter()
+                .map(|(key, _)| painter.text_width(key))
+                .fold(0.0, f32::max)
+            + 32.0;
         let mut cursor = y + 18.0 + line_height + 14.0;
         for (key, action) in lines {
             painter.text(x + 24.0, cursor, theme::ACCENT, key);
-            painter.text(x + 160.0, cursor, theme::TEXT_DIM, action);
+            painter.text(key_column, cursor, theme::TEXT_DIM, action);
             cursor += line_height + 10.0;
         }
     }
@@ -819,6 +1369,22 @@ impl App {
             }
             return;
         }
+        self.open_hover = false;
+        if self.images.len() > 1 && !self.crop_mode && !self.help {
+            if inside(self.nav_prev, x, y) {
+                self.step(-1);
+                return;
+            }
+            if inside(self.nav_next, x, y) {
+                self.step(1);
+                return;
+            }
+        }
+        if self.crop_mode {
+            self.crop_start = Some((x, y));
+            self.crop_rect = None;
+            return;
+        }
         let now = Instant::now();
         let double = self
             .last_click
@@ -826,7 +1392,7 @@ impl App {
             .unwrap_or(false);
         self.last_click = Some(now);
         if double {
-            if self.target_zoom > 1.01 {
+            if (self.target_zoom - 1.0).abs() > 0.01 {
                 self.target_zoom = 1.0;
                 self.target_pan = (0.0, 0.0);
             } else {
@@ -843,11 +1409,54 @@ impl App {
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
-        if let Some((start, origin)) = self.drag {
-            let target = (origin.0 + (x - start.0), origin.1 + (y - start.1));
-            self.pan = target;
-            self.target_pan = target;
+        if self.crop_mode {
+            if let Some(start) = self.crop_start {
+                let image = self.image_rect;
+                let clamp_x = |value: f32| value.clamp(image[0], image[0] + image[2]);
+                let clamp_y = |value: f32| value.clamp(image[1], image[1] + image[3]);
+                let (sx, sy) = (clamp_x(start.0), clamp_y(start.1));
+                let (cx, cy) = (clamp_x(x), clamp_y(y));
+                let width = (cx - sx).abs();
+                let height = (cy - sy).abs();
+                self.crop_rect = if width > 4.0 && height > 4.0 {
+                    Some([sx.min(cx), sy.min(cy), width, height])
+                } else {
+                    None
+                };
+            }
+            return;
         }
+        if self.images.is_empty() {
+            let [bx, by, bw, bh] = self.open_button;
+            let hover = x >= bx && x <= bx + bw && y >= by && y <= by + bh;
+            if hover != self.open_hover {
+                self.open_hover = hover;
+                if let Some(window) = &self.window {
+                    window.set_cursor(if hover {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+            }
+            return;
+        }
+        if self.drag.is_some() {
+            if let Some((start, origin)) = self.drag {
+                let target = (origin.0 + (x - start.0), origin.1 + (y - start.1));
+                self.pan = target;
+                self.target_pan = target;
+            }
+            return;
+        }
+        // Only the navigation buttons use a hand cursor.
+        let over_nav =
+            self.images.len() > 1 && (inside(self.nav_prev, x, y) || inside(self.nav_next, x, y));
+        self.set_cursor_icon(if over_nav {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        });
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
@@ -872,6 +1481,8 @@ impl ApplicationHandler<UserEvent> for App {
         let attributes = Window::default_attributes()
             .with_title("PicToRest")
             .with_theme(Some(Theme::Dark))
+            // Shown after the first frame, so the window never flashes white.
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(480.0, 320.0));
         let window = match event_loop.create_window(attributes) {
@@ -882,6 +1493,13 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        // Same icon as the executable, also when run from cargo.
+        if let Ok(source) = image::load_from_memory(include_bytes!("../assets/icon-source.png")) {
+            let rgba = source.into_rgba8();
+            if let Ok(icon) = Icon::from_rgba(rgba.as_raw().clone(), rgba.width(), rgba.height()) {
+                window.set_window_icon(Some(icon));
+            }
+        }
         // One text atlas at the monitor scale, so glyphs stay crisp.
         let scale = window.scale_factor() as f32;
         let scale = scale.clamp(1.0, 2.5);
@@ -900,8 +1518,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.font = Some(font);
         self.font_scale = scale;
-        window.request_redraw();
-        self.window = Some(window);
+        self.window = Some(Arc::clone(&window));
+        self.update_title();
+        // Paint one dark frame before the window appears.
+        self.draw();
+        window.set_visible(true);
+        self.visible = true;
     }
 
     fn window_event(
@@ -916,14 +1538,27 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
                 }
+                // A selection in screen pixels is not valid after a resize.
+                self.crop_start = None;
+                self.crop_rect = None;
+                self.drag = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
+            WindowEvent::Focused(false) => {
+                // Do not keep a drag or selection that the user cannot finish.
+                self.drag = None;
+                self.crop_start = None;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.open_hover = false;
+                self.drop_hover = false;
+            }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_mouse_move(position.x as f32, position.y as f32);
-                if self.drag.is_some() {
+                if self.drag.is_some() || self.crop_start.is_some() {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -935,8 +1570,13 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_mouse_press(x, y, button);
                 } else {
                     self.drag = None;
+                    self.crop_start = None;
                     if let Some(window) = &self.window {
-                        window.set_cursor(CursorIcon::Default);
+                        window.set_cursor(if self.crop_mode {
+                            CursorIcon::Crosshair
+                        } else {
+                            CursorIcon::Default
+                        });
                     }
                 }
                 if let Some(window) = &self.window {
@@ -957,7 +1597,20 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            WindowEvent::HoveredFile(_) => {
+                self.drop_hover = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.drop_hover = false;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::DroppedFile(path) => {
+                self.drop_hover = false;
                 self.open_dropped(path);
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -976,10 +1629,40 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Loaded { key, result } => self.handle_loaded(key, result),
+            UserEvent::Discarded { key } => {
+                self.pending.remove(&key);
+            }
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Slideshow: advance on time and wake the loop for the next photo.
+        if self.playing && self.images.len() > 1 {
+            let due = self.slide_at.map(|at| at <= Instant::now()).unwrap_or(true);
+            if due {
+                self.step(1);
+                self.slide_at = Some(Instant::now() + Duration::from_secs_f32(SLIDE));
+            }
+            if let Some(at) = self.slide_at {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            }
+        } else {
+            if self.playing {
+                self.playing = false;
+                self.slide_at = None;
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        // Safety net: the window is created hidden and shown after the first
+        // frame. Show it anyway if that frame did not arrive.
+        if !self.visible {
+            if let Some(window) = &self.window {
+                if self.started.elapsed().as_millis() > 300 && window.is_visible() != Some(true) {
+                    window.set_visible(true);
+                    self.visible = true;
+                }
+            }
+        }
         let mut redraw = self.animate();
         if self.fade_active() {
             redraw = true;
@@ -1074,5 +1757,31 @@ impl<'a> Painter<'a> {
 
     fn image(&mut self, draw: ImageDraw) {
         self.scene.top().images.push(draw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_ZOOM, MIN_ZOOM, clamp_zoom, pan_limit};
+
+    #[test]
+    fn a_small_photo_cannot_be_dragged() {
+        assert_eq!(pan_limit(400.0, 800.0), 0.0);
+        assert_eq!(pan_limit(800.0, 800.0), 0.0);
+    }
+
+    #[test]
+    fn a_zoomed_photo_keeps_a_part_visible() {
+        let limit = pan_limit(1600.0, 800.0);
+        assert!(limit > 0.0);
+        assert!(limit < 1600.0);
+    }
+
+    #[test]
+    fn zoom_stays_inside_the_allowed_range() {
+        assert_eq!(clamp_zoom(0.0001), MIN_ZOOM);
+        assert_eq!(clamp_zoom(0.5), 0.5);
+        assert_eq!(clamp_zoom(1000.0), MAX_ZOOM);
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
     }
 }

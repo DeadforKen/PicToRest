@@ -23,6 +23,10 @@ OutputDir=..\dist
 OutputBaseFilename=PicToRest-{#MyAppVersion}-setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName} {#MyAppVersion}
+ChangesAssociations=yes
+CloseApplications=yes
+RestartApplications=no
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -49,52 +53,63 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-[Registry]
-; Windows "Default apps" entry.
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Visor de fotos minimalista"
-Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "Software\PicToRest\Capabilities"; Tasks: associate; Flags: uninsdeletevalue
-
-; ProgIDs and file associations, only when the user asks for them.
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpg"; ValueType: string; ValueName: ""; ValueData: "Foto JPEG"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpg\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpg\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpg"; ValueData: "PicToRest.jpg"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpeg"; ValueType: string; ValueName: ""; ValueData: "Foto JPEG"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpeg\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.jpeg\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpeg"; ValueData: "PicToRest.jpeg"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.png"; ValueType: string; ValueName: ""; ValueData: "Imagen PNG"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.png\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.png\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".png"; ValueData: "PicToRest.png"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.webp"; ValueType: string; ValueName: ""; ValueData: "Imagen WebP"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.webp\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.webp\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".webp"; ValueData: "PicToRest.webp"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.gif"; ValueType: string; ValueName: ""; ValueData: "Imagen GIF"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.gif\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.gif\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gif"; ValueData: "PicToRest.gif"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.bmp"; ValueType: string; ValueName: ""; ValueData: "Imagen BMP"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.bmp\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.bmp\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".bmp"; ValueData: "PicToRest.bmp"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tif"; ValueType: string; ValueName: ""; ValueData: "Imagen TIFF"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tif\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tif\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".tif"; ValueData: "PicToRest.tif"; Tasks: associate
-
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tiff"; ValueType: string; ValueName: ""; ValueData: "Imagen TIFF"; Tasks: associate; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tiff\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\PicToRest.tiff\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate
-Root: HKCU; Subkey: "Software\PicToRest\Capabilities\FileAssociations"; ValueType: string; ValueName: ".tiff"; ValueData: "PicToRest.tiff"; Tasks: associate
-
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  AssocExtensions: array[0..23] of String = (
+    '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.apng', '.webp', '.gif',
+    '.tif', '.tiff', '.bmp', '.avif', '.heif', '.heic', '.dng', '.cr2',
+    '.cr3', '.nef', '.arw', '.orf', '.rw2', '.raf', '.pef', '.srw');
+
+procedure RegisterAssociations();
+var
+  Index: Integer;
+  ProgId: String;
+  Executable: String;
+begin
+  Executable := ExpandConstant('{app}\{#MyAppExeName}');
+  RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationName', '{#MyAppName}');
+  RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationDescription',
+    'Visor de fotos minimalista');
+  for Index := Low(AssocExtensions) to High(AssocExtensions) do
+  begin
+    ProgId := 'PicToRest' + AssocExtensions[Index];
+    RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId, '', 'Foto ' + AssocExtensions[Index]);
+    RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId + '\DefaultIcon', '',
+      '"' + Executable + '",0');
+    RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId + '\shell\open\command', '',
+      '"' + Executable + '" "%1"');
+    RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities\FileAssociations',
+      AssocExtensions[Index], ProgId);
+  end;
+  RegWriteStringValue(HKCU, 'Software\RegisteredApplications', '{#MyAppName}',
+    'Software\PicToRest\Capabilities');
+end;
+
+procedure UnregisterAssociations();
+var
+  Index: Integer;
+begin
+  for Index := Low(AssocExtensions) to High(AssocExtensions) do
+  begin
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\PicToRest' + AssocExtensions[Index]);
+    RegDeleteValue(HKCU, 'Software\PicToRest\Capabilities\FileAssociations',
+      AssocExtensions[Index]);
+  end;
+  RegDeleteValue(HKCU, 'Software\RegisteredApplications', '{#MyAppName}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\PicToRest');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('associate') then
+    RegisterAssociations();
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    UnregisterAssociations();
+end;

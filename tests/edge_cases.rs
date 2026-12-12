@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pictorest::decoder::{self, DecodeLimits, DecodedImage};
+use pictorest::decoder::{self, DecodeLimits};
 use pictorest::model::FormatKind;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -18,7 +18,6 @@ fn empty_file_is_an_error_not_a_panic() {
     let path = dir.join("vacia.jpg");
     let _ = std::fs::write(&path, []);
     assert!(decoder::decode_image(&path, DecodeLimits::default()).is_err());
-    assert!(decoder::decode_thumbnail(&path).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -65,14 +64,5 @@ fn absurd_sizes_are_rejected_before_allocation() {
 #[test]
 fn missing_files_and_bad_paths_are_ignored() {
     let absent = Path::new("C:/ruta/que/no/existe/foto.jpg");
-    assert!(decoder::content_hash(absent).is_err());
     assert_eq!(decoder::detect_format(absent), FormatKind::Jpeg);
-    let png = DecodedImage {
-        width: 2,
-        height: 2,
-        pixels: vec![0; 16],
-    };
-    let encoded = decoder::encode_png(&png).unwrap_or_default();
-    assert!(!encoded.is_empty());
-    assert!(decoder::decode_png(&encoded).is_ok());
 }

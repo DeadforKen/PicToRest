@@ -456,21 +456,40 @@ impl Renderer {
         });
         // The mip chain adds about a third more bytes.
         let bytes = expected + expected / 3;
-        self.gpu_bytes = self.gpu_bytes.saturating_add(bytes);
-        self.images.insert(
+        if let Some(previous) = self.images.insert(
             key,
             GpuImage {
                 uniform: buffer,
                 bind_group,
                 bytes,
             },
-        );
+        ) {
+            // Replacing a texture must not inflate the budget.
+            self.gpu_bytes = self.gpu_bytes.saturating_sub(previous.bytes);
+        }
+        self.gpu_bytes = self.gpu_bytes.saturating_add(bytes);
         Ok(())
+    }
+
+    /// Drop every uploaded photo texture.
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+        self.gpu_bytes = 0;
     }
 
     /// True when the texture for `key` is already on the GPU.
     pub fn has_image(&self, key: u64) -> bool {
         self.images.contains_key(&key)
+    }
+
+    /// Bytes used by every uploaded photo.
+    pub fn used_bytes(&self) -> usize {
+        self.gpu_bytes
+    }
+
+    /// Bytes of one uploaded photo, when it is on the GPU.
+    pub fn image_bytes(&self, key: u64) -> Option<usize> {
+        self.images.get(&key).map(|image| image.bytes)
     }
 
     /// Drop textures outside `keep` when the budget is exceeded.
