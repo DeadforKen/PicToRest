@@ -57,15 +57,46 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-const
-  AssocExtensions: array[0..23] of String = (
-    '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.apng', '.webp', '.gif',
-    '.tif', '.tiff', '.bmp', '.avif', '.heif', '.heic', '.dng', '.cr2',
-    '.cr3', '.nef', '.arw', '.orf', '.rw2', '.raf', '.pef', '.srw');
+function AssocExtensionCount: Integer;
+begin
+  Result := 24;
+end;
+
+function AssocExtension(Index: Integer): String;
+begin
+  Result := '';
+  case Index of
+    0: Result := '.jpg';
+    1: Result := '.jpeg';
+    2: Result := '.jpe';
+    3: Result := '.jfif';
+    4: Result := '.png';
+    5: Result := '.apng';
+    6: Result := '.webp';
+    7: Result := '.gif';
+    8: Result := '.tif';
+    9: Result := '.tiff';
+    10: Result := '.bmp';
+    11: Result := '.avif';
+    12: Result := '.heif';
+    13: Result := '.heic';
+    14: Result := '.dng';
+    15: Result := '.cr2';
+    16: Result := '.cr3';
+    17: Result := '.nef';
+    18: Result := '.arw';
+    19: Result := '.orf';
+    20: Result := '.rw2';
+    21: Result := '.raf';
+    22: Result := '.pef';
+    23: Result := '.srw';
+  end;
+end;
 
 procedure RegisterAssociations();
 var
   Index: Integer;
+  Extension: String;
   ProgId: String;
   Executable: String;
 begin
@@ -73,16 +104,17 @@ begin
   RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationName', '{#MyAppName}');
   RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationDescription',
     'Visor de fotos minimalista');
-  for Index := Low(AssocExtensions) to High(AssocExtensions) do
+  for Index := 0 to AssocExtensionCount - 1 do
   begin
-    ProgId := 'PicToRest' + AssocExtensions[Index];
-    RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId, '', 'Foto ' + AssocExtensions[Index]);
+    Extension := AssocExtension(Index);
+    ProgId := 'PicToRest' + Extension;
+    RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId, '', 'Foto ' + Extension);
     RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId + '\DefaultIcon', '',
       '"' + Executable + '",0');
     RegWriteStringValue(HKCU, 'Software\Classes\' + ProgId + '\shell\open\command', '',
       '"' + Executable + '" "%1"');
     RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities\FileAssociations',
-      AssocExtensions[Index], ProgId);
+      Extension, ProgId);
   end;
   RegWriteStringValue(HKCU, 'Software\RegisteredApplications', '{#MyAppName}',
     'Software\PicToRest\Capabilities');
@@ -91,12 +123,14 @@ end;
 procedure UnregisterAssociations();
 var
   Index: Integer;
+  Extension: String;
 begin
-  for Index := Low(AssocExtensions) to High(AssocExtensions) do
+  for Index := 0 to AssocExtensionCount - 1 do
   begin
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\PicToRest' + AssocExtensions[Index]);
+    Extension := AssocExtension(Index);
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\PicToRest' + Extension);
     RegDeleteValue(HKCU, 'Software\PicToRest\Capabilities\FileAssociations',
-      AssocExtensions[Index]);
+      Extension);
   end;
   RegDeleteValue(HKCU, 'Software\RegisteredApplications', '{#MyAppName}');
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\PicToRest');
