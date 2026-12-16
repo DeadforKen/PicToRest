@@ -1518,8 +1518,23 @@ impl App {
             .unwrap_or_default();
         let label = util::ellipsize(&name, 64);
         painter.text(18.0, top + padding, theme::TEXT, &label);
+        // Show zoom against real pixels, not against the fit size.
         let zoom = if (self.zoom - 1.0).abs() > 0.01 {
-            format!("   {:.0}%", self.zoom * 100.0)
+            let percent = self
+                .metas
+                .get(&self.current_key())
+                .map(|meta| {
+                    let area = self.image_area();
+                    let (fit_w, _) =
+                        fit_size(meta.width as f32, meta.height as f32, area[2], area[3]);
+                    if meta.width > 0 {
+                        (fit_w / meta.width as f32) * self.zoom * 100.0
+                    } else {
+                        self.zoom * 100.0
+                    }
+                })
+                .unwrap_or(self.zoom * 100.0);
+            format!("   {:.0}%", percent)
         } else {
             String::new()
         };
@@ -1618,8 +1633,10 @@ impl App {
             ("Flechas", "foto anterior / siguiente"),
             ("F", "ajustar a la ventana"),
             ("1 / 2", "tamaño real / 200 %"),
+            ("Rueda del ratón", "acercar / alejar"),
             ("+ / -", "acercar / alejar"),
-            ("Arrastrar", "mover con zoom"),
+            ("Arrastrar", "mover la foto"),
+            ("Doble clic", "tamaño real / ajustar"),
             ("I", "datos del archivo"),
             ("O", "abrir una foto"),
             ("C", "recortar y guardar copia"),
@@ -2143,6 +2160,14 @@ impl App {
             }
             return;
         }
+        // Help covers the photo, so a click there only closes nothing.
+        if self.help {
+            return;
+        }
+        // Drag the photo only from the photo area, never from the footer.
+        if !inside(self.image_area(), x, y) {
+            return;
+        }
         // The photo can always be dragged, with or without zoom.
         self.drag = Some(((x, y), self.pan));
         if let Some(window) = &self.window {
@@ -2231,7 +2256,16 @@ impl App {
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.menu.is_some() || self.settings_open {
+        if self.menu.is_some()
+            || self.settings_open
+            || self.help
+            || self.images.is_empty()
+            || self.crop_mode
+        {
+            return;
+        }
+        // The footer and the side buttons do not zoom the photo.
+        if !inside(self.image_area(), self.cursor.0, self.cursor.1) {
             return;
         }
         let amount = match delta {
