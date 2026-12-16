@@ -37,12 +37,21 @@ DirectX 12.
 - `Supr`: mueve la foto a la papelera de Windows, después de pedir confirmación.
 - `I`: datos del archivo: tamaño, carpeta, cámara, ISO y fecha.
 - `H` o `F1`: ayuda. `F11`: pantalla completa.
+- Clic derecho: abre el menú con **Configuración**, **Abrir ubicación del archivo**,
+  copiar la ruta, datos del archivo, recortar, presentación, pantalla completa,
+  mover a la papelera y salir.
+- **Configuración**: ajusta los segundos de la presentación automática y activa o
+  desactiva la transición suave entre fotos. Se recuerda entre sesiones.
+- Las fotos se decodifican en segundo plano con prioridad para la foto visible y
+  prefetch de las vecinas, sin bloquear la interfaz.
+- El cambio de foto usa un fundido cruzado suave.
 - `Esc`: sale de pantalla completa o cierra la app.
 
 ## Formatos
 
-JPEG, PNG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, PNM, HDR y RAW de cámara
-(DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW).
+JPEG, PNG, APNG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, PNM (PBM, PGM, PPM), HDR
+y RAW de cámara (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW).
+Los archivos sin firma conocida (por ejemplo TGA) se abren usando la extensión.
 AVIF y HEIF muestran un aviso claro: este build no incluye su códec.
 
 También puedes abrir un archivo o una carpeta desde la línea de comandos:
@@ -72,7 +81,9 @@ El binario queda en `target\release\pictorest.exe`.
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\pictorest.iss
 ```
 
-El instalador queda en `dist\PicToRest-0.1.0-setup.exe`.
+El instalador queda en `dist\PicToRest-0.1.0-setup.exe`. Incluye asistente moderno,
+idioma español e inglés, acceso directo opcional, registro opcional de
+asociaciones de archivos y desinstalador limpio.
 
 ## Integración continua
 

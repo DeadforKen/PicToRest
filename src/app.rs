@@ -6,12 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -68,40 +67,205 @@ struct LoadJob {
     limits: DecodeLimits,
 }
 
-fn spawn_loader(
-    proxy: EventLoopProxy<UserEvent>,
-    wanted: Arc<AtomicI64>,
-) -> (Sender<LoadJob>, Option<JoinHandle<()>>) {
-    let (tx, rx) = crossbeam_channel::unbounded::<LoadJob>();
-    let handle = std::thread::Builder::new()
-        .name("pictorest-loader".to_owned())
-        .spawn(move || {
-            while let Ok(job) = rx.recv() {
-                // Skip work for photos the user already left behind.
-                let current = wanted.load(Ordering::Relaxed);
-                if (job.key as i64 - current).abs() > 1 {
-                    let _ = proxy.send_event(UserEvent::Discarded { key: job.key });
-                    continue;
-                }
-                let result = decoder::decode_image(&job.path, job.limits)
-                    .map(|(image, meta)| {
-                        let mips = decoder::mip_chain(&image);
-                        (image, mips, meta)
-                    })
-                    .map_err(|error| error.user_message());
-                if proxy
-                    .send_event(UserEvent::Loaded {
-                        key: job.key,
-                        result,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+/// Shared job queue for the decoder threads.
+struct LoadQueue {
+    jobs: Vec<LoadJob>,
+    shutdown: bool,
+}
+
+/// Priority loader: the photo on screen always decodes first, neighbours are
+/// prefetched in the background and stale jobs are dropped at once.
+struct Loader {
+    queue: Arc<(Mutex<LoadQueue>, Condvar)>,
+    _workers: Vec<JoinHandle<()>>,
+}
+
+impl Loader {
+    fn spawn(proxy: EventLoopProxy<UserEvent>, wanted: Arc<AtomicI64>) -> Self {
+        let proxy = Arc::new(proxy);
+        let queue = Arc::new((
+            Mutex::new(LoadQueue {
+                jobs: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let count = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(2)
+            .clamp(1, 2);
+        let mut workers = Vec::new();
+        for index in 0..count {
+            let queue = Arc::clone(&queue);
+            let proxy = Arc::clone(&proxy);
+            let wanted = Arc::clone(&wanted);
+            let handle = std::thread::Builder::new()
+                .name(format!("pictorest-decoder-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*queue;
+                            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                            loop {
+                                let current = wanted.load(Ordering::Relaxed);
+                                // Drop work for photos the user already left behind.
+                                loop {
+                                    let stale = state
+                                        .jobs
+                                        .iter()
+                                        .position(|job| (job.key as i64 - current).abs() > 1);
+                                    let Some(position) = stale else {
+                                        break;
+                                    };
+                                    let old = state.jobs.remove(position);
+                                    let _ = proxy.send_event(UserEvent::Discarded { key: old.key });
+                                }
+                                if state.jobs.is_empty() {
+                                    if state.shutdown {
+                                        break None;
+                                    }
+                                    state =
+                                        cvar.wait(state).unwrap_or_else(|error| error.into_inner());
+                                    continue;
+                                }
+                                // Always pick the job closest to the photo on screen.
+                                let best = state
+                                    .jobs
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, job)| (job.key as i64 - current).abs())
+                                    .map(|(position, _)| position)
+                                    .unwrap_or(0);
+                                break Some(state.jobs.remove(best));
+                            }
+                        };
+                        let Some(job) = job else {
+                            break;
+                        };
+                        let result = decoder::decode_image(&job.path, job.limits)
+                            .map(|(image, meta)| {
+                                let mips = decoder::mip_chain(&image);
+                                (image, mips, meta)
+                            })
+                            .map_err(|error| error.user_message());
+                        if proxy
+                            .send_event(UserEvent::Loaded {
+                                key: job.key,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+            if let Some(handle) = handle {
+                workers.push(handle);
             }
-        })
-        .ok();
-    (tx, handle)
+        }
+        Self {
+            queue,
+            _workers: workers,
+        }
+    }
+
+    fn submit(&self, job: LoadJob) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        state.jobs.retain(|queued| queued.key != job.key);
+        state.jobs.push(job);
+        cvar.notify_one();
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        state.shutdown = true;
+        cvar.notify_all();
+    }
+}
+
+/// User preferences, stored in `%LOCALAPPDATA%\PicToRest\settings.json`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    slide_seconds: f32,
+    transitions: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            slide_seconds: SLIDE,
+            transitions: true,
+        }
+    }
+}
+
+impl Settings {
+    fn load() -> Self {
+        let path = util::app_data_dir().join("settings.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let dir = util::app_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(dir.join("settings.json"), text);
+        }
+    }
+
+    fn sanitized(mut self) -> Self {
+        if !self.slide_seconds.is_finite() {
+            self.slide_seconds = SLIDE;
+        }
+        self.slide_seconds = self.slide_seconds.clamp(1.0, 30.0);
+        self
+    }
+}
+
+/// Actions offered by the right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Open,
+    OpenLocation,
+    CopyPath,
+    Info,
+    Crop,
+    Slideshow,
+    Fullscreen,
+    Settings,
+    Delete,
+    Help,
+    Quit,
+}
+
+/// One row of the context menu with its screen rectangle.
+#[derive(Debug, Clone)]
+struct MenuItem {
+    label: &'static str,
+    shortcut: &'static str,
+    action: MenuAction,
+    enabled: bool,
+    danger: bool,
+    separator_before: bool,
+    rect: [f32; 4],
+}
+
+/// Open right-click menu.
+#[derive(Debug, Clone)]
+struct ContextMenu {
+    rect: [f32; 4],
+    items: Vec<MenuItem>,
+    hover: Option<usize>,
 }
 
 /// How far the photo may move before part of it leaves the window.
@@ -158,9 +322,8 @@ pub struct App {
     pending: HashSet<u64>,
     failed: HashMap<u64, String>,
     keep: Vec<u64>,
-    load_tx: Sender<LoadJob>,
+    loader: Loader,
     wanted: Arc<AtomicI64>,
-    _loader: Option<JoinHandle<()>>,
     zoom: f32,
     target_zoom: f32,
     pan: (f32, f32),
@@ -188,6 +351,15 @@ pub struct App {
     slide_at: Option<Instant>,
     nav_prev: [f32; 4],
     nav_next: [f32; 4],
+    menu: Option<ContextMenu>,
+    settings_open: bool,
+    settings: Settings,
+    settings_panel: [f32; 4],
+    settings_minus: [f32; 4],
+    settings_plus: [f32; 4],
+    settings_toggle: [f32; 4],
+    settings_close: [f32; 4],
+    prev_key: Option<u64>,
 }
 
 impl App {
@@ -208,7 +380,8 @@ impl App {
             }
         }
         let wanted = Arc::new(AtomicI64::new(index as i64));
-        let (load_tx, loader) = spawn_loader(proxy, Arc::clone(&wanted));
+        let loader = Loader::spawn(proxy, Arc::clone(&wanted));
+        let settings = Settings::load();
         let now = Instant::now();
         Ok(Self {
             images,
@@ -224,9 +397,8 @@ impl App {
             pending: HashSet::new(),
             failed: HashMap::new(),
             keep: Vec::new(),
-            load_tx,
+            loader,
             wanted,
-            _loader: loader,
             zoom: 1.0,
             target_zoom: 1.0,
             pan: (0.0, 0.0),
@@ -254,6 +426,15 @@ impl App {
             slide_at: None,
             nav_prev: [0.0; 4],
             nav_next: [0.0; 4],
+            menu: None,
+            settings_open: false,
+            settings,
+            settings_panel: [0.0; 4],
+            settings_minus: [0.0; 4],
+            settings_plus: [0.0; 4],
+            settings_toggle: [0.0; 4],
+            settings_close: [0.0; 4],
+            prev_key: None,
         })
     }
 
@@ -309,9 +490,8 @@ impl App {
             path: path.clone(),
             limits,
         };
-        if self.load_tx.send(job).is_ok() {
-            self.pending.insert(key);
-        }
+        self.loader.submit(job);
+        self.pending.insert(key);
     }
 
     fn reset_view(&mut self) {
@@ -325,10 +505,24 @@ impl App {
         if self.images.is_empty() {
             return;
         }
+        let previous = self.index;
+        let previous_key = self.current_key();
+        let had_previous = self.has_gpu(previous_key) && self.metas.contains_key(&previous_key);
         self.index = index.min(self.images.len() - 1);
+        // Cross-fade from the old photo to the new one.
+        self.prev_key = if self.index != previous
+            && had_previous
+            && self.settings.transitions
+            && !self.failed.contains_key(&(self.index as u64))
+        {
+            Some(previous_key)
+        } else {
+            None
+        };
         self.wanted.store(self.index as i64, Ordering::Relaxed);
         if self.playing {
-            self.slide_at = Some(Instant::now() + Duration::from_secs_f32(SLIDE));
+            self.slide_at =
+                Some(Instant::now() + Duration::from_secs_f32(self.settings.slide_seconds));
         }
         // Try again on a photo that failed before, in case the file changed.
         self.failed.remove(&(self.index as u64));
@@ -373,7 +567,7 @@ impl App {
             let mut files = scanner::collect_files(std::slice::from_ref(&path), &cancel);
             files.sort();
             if files.is_empty() {
-                self.set_notice("esa carpeta no tiene fotos");
+                self.set_notice("Esa carpeta no tiene fotos");
                 return;
             }
             let start = self.images.len();
@@ -389,7 +583,7 @@ impl App {
         let supported =
             is_supported_extension(&path) || decoder::detect_format(&path) != FormatKind::Unknown;
         if !supported {
-            self.set_notice("ese archivo no parece una imagen");
+            self.set_notice("Ese archivo no parece una imagen");
             return;
         }
         self.add_opened(vec![path]);
@@ -452,15 +646,30 @@ impl App {
         } else {
             self.pan = self.target_pan;
         }
+        if self.prev_key.is_some()
+            && !self.fade_active()
+            && (self.has_gpu(self.current_key()) || self.failed.contains_key(&self.current_key()))
+        {
+            self.prev_key = None;
+        }
         moving
     }
 
     fn fade_active(&self) -> bool {
-        self.shown_at.elapsed().as_secs_f32() < FADE
+        self.settings.transitions && self.shown_at.elapsed().as_secs_f32() < FADE
+    }
+
+    /// Eased fade-in progress from 0 to 1.
+    fn fade_progress(&self) -> f32 {
+        if !self.settings.transitions {
+            return 1.0;
+        }
+        let t = (self.shown_at.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     fn opacity(&self) -> f32 {
-        (self.shown_at.elapsed().as_secs_f32() / FADE).clamp(0.0, 1.0)
+        self.fade_progress()
     }
 
     fn handle_loaded(
@@ -474,7 +683,9 @@ impl App {
                 self.metas.insert(key, meta);
                 let weight = image.byte_len();
                 let _ = self.cpu.insert(key, image, weight);
-                let current = key == self.current_key();
+                let current_key = self.current_key();
+                let current = key == current_key;
+                let nearby = (key as i64 - current_key as i64).abs() <= 1;
                 if let Some(renderer) = self.renderer.as_mut() {
                     // A big photo can use the whole budget. Do not push a
                     // neighbour over it: it would be evicted and uploaded
@@ -482,7 +693,7 @@ impl App {
                     let needed = weight.saturating_add(weight / 3);
                     let room =
                         renderer.used_bytes().saturating_add(needed) <= renderer::gpu_budget();
-                    if current || room {
+                    if current || (nearby && room) {
                         if let Some(pixels) = self.cpu.peek(&key) {
                             if let Err(error) = renderer.upload(key, pixels, &mips) {
                                 self.failed.insert(key, error.user_message());
@@ -504,6 +715,37 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
+        if self.settings_open {
+            if let Key::Named(NamedKey::Escape) = key {
+                self.settings_open = false;
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.menu = None;
+                    self.set_cursor_icon(CursorIcon::Default);
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let action = self.menu.as_ref().and_then(|menu| {
+                        menu.hover
+                            .and_then(|index| menu.items.get(index))
+                            .filter(|item| item.enabled)
+                            .or_else(|| menu.items.iter().find(|item| item.enabled))
+                            .map(|item| item.action)
+                    });
+                    if let Some(action) = action {
+                        self.menu = None;
+                        self.run_action(event_loop, action);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.move_menu_hover(1),
+                Key::Named(NamedKey::ArrowUp) => self.move_menu_hover(-1),
+                _ => {}
+            }
+            return;
+        }
         if let Key::Named(named) = key {
             match named {
                 NamedKey::Escape => {
@@ -619,14 +861,14 @@ impl App {
             CursorIcon::Default
         });
         if self.crop_mode {
-            self.set_notice("arrastra para recortar   enter guarda una copia   esc cancela");
+            self.set_notice("Arrastra para recortar   Enter guarda una copia   Esc cancela");
         }
     }
 
     /// Save the selected region as a new file. The original is untouched.
     fn export_crop(&mut self) {
         let Some(rect) = self.crop_rect else {
-            self.set_notice("arrastra sobre la foto para elegir el recorte");
+            self.set_notice("Arrastra sobre la foto para elegir el recorte");
             return;
         };
         let key = self.current_key();
@@ -638,7 +880,7 @@ impl App {
             return;
         }
         let Some(source) = self.cpu.peek(&key) else {
-            self.set_notice("la foto aun se esta cargando");
+            self.set_notice("La foto aún se está cargando");
             return;
         };
         let (src_w, src_h) = (source.width as f32, source.height as f32);
@@ -651,7 +893,7 @@ impl App {
         let crop_w = right.saturating_sub(left);
         let crop_h = bottom.saturating_sub(top);
         if crop_w < 4 || crop_h < 4 {
-            self.set_notice("el recorte es demasiado pequeno; arrastra mas");
+            self.set_notice("El recorte es demasiado pequeño; arrastra más");
             return;
         }
         let stem = path
@@ -671,7 +913,7 @@ impl App {
         let buffer = match decoder::crop_region(source, left, top, crop_w, crop_h) {
             Some(buffer) => buffer,
             None => {
-                self.set_notice("no se pudo preparar el recorte");
+                self.set_notice("No se pudo preparar el recorte");
                 return;
             }
         };
@@ -695,9 +937,9 @@ impl App {
                 self.crop_mode = false;
                 self.crop_rect = None;
                 self.set_cursor_icon(CursorIcon::Default);
-                self.set_notice(format!("recorte guardado en {}", target.display()));
+                self.set_notice(format!("Recorte guardado en {}", target.display()));
             }
-            Err(error) => self.set_notice(format!("no se pudo guardar el recorte: {error}")),
+            Err(error) => self.set_notice(format!("No se pudo guardar el recorte: {error}")),
         }
     }
 
@@ -712,7 +954,7 @@ impl App {
             .unwrap_or_else(|| path.display().to_string());
         let answer = rfd::MessageDialog::new()
             .set_title("Mover a la papelera")
-            .set_description(format!("Mover \"{name}\" a la papelera?"))
+            .set_description(format!("¿Mover \"{name}\" a la papelera?"))
             .set_buttons(rfd::MessageButtons::YesNo)
             .set_level(rfd::MessageLevel::Warning)
             .show();
@@ -732,7 +974,7 @@ impl App {
                     let next = self.index.min(self.images.len() - 1);
                     self.show(next);
                 }
-                self.set_notice(format!("{name} esta en la papelera"));
+                self.set_notice(format!("{name} está en la papelera"));
             }
             Err(error) => self.set_notice(error.user_message()),
         }
@@ -748,24 +990,25 @@ impl App {
         self.pending.clear();
         self.failed.clear();
         self.keep.clear();
+        self.prev_key = None;
     }
 
     /// Play or pause the slideshow. Needs more than one photo.
     fn toggle_playback(&mut self) {
         if self.images.len() < 2 {
-            self.set_notice("abre una carpeta con varias fotos para la presentacion");
+            self.set_notice("Abre una carpeta con varias fotos para la presentación");
             return;
         }
         self.playing = !self.playing;
         self.slide_at = if self.playing {
-            Some(Instant::now() + Duration::from_secs_f32(SLIDE))
+            Some(Instant::now() + Duration::from_secs_f32(self.settings.slide_seconds))
         } else {
             None
         };
         if self.playing {
-            self.set_notice("presentacion activada   p para pausar");
+            self.set_notice("Presentación activada   P para pausar");
         } else {
-            self.set_notice("presentacion en pausa");
+            self.set_notice("Presentación en pausa");
         }
     }
 
@@ -880,6 +1123,26 @@ impl App {
                 .metas
                 .get(&key)
                 .map(|meta| (meta.width as f32, meta.height as f32));
+            let ready = source.is_some() && self.has_gpu(key);
+            // Draw the previous photo below while the new one fades in.
+            if let Some(previous) = self.prev_key {
+                let previous_ready = self
+                    .metas
+                    .get(&previous)
+                    .map(|meta| (meta.width as f32, meta.height as f32))
+                    .filter(|_| self.has_gpu(previous));
+                if let Some((prev_w, prev_h)) = previous_ready {
+                    let opacity = if ready {
+                        1.0 - self.fade_progress()
+                    } else {
+                        1.0
+                    };
+                    if opacity > 0.0 {
+                        self.keep.push(previous);
+                        self.place_under(&mut painter, area, prev_w, prev_h, previous, opacity);
+                    }
+                }
+            }
             let mut placed = false;
             if let Some((src_w, src_h)) = source {
                 if self.has_gpu(key) {
@@ -891,7 +1154,7 @@ impl App {
                 let line = painter.line_height();
                 self.draw_status_text(&mut painter, key);
                 if self.failed.contains_key(&key) {
-                    let hint = "pulsa una flecha para cambiar de foto";
+                    let hint = "Pulsa una flecha para cambiar de foto";
                     let hint_w = painter.text_width(hint);
                     painter.text(
                         (self.size.0 - hint_w) * 0.5,
@@ -919,13 +1182,17 @@ impl App {
         if self.help {
             self.draw_help(&mut painter);
         }
+        if self.settings_open {
+            self.draw_settings(&mut painter);
+        }
+        self.draw_menu(&mut painter);
 
         self.scene = scene;
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.trim(&self.keep, renderer::gpu_budget());
             let outcome = renderer.render(&self.scene);
             if let Err(error) = outcome {
-                let text = format!("dibujo fallido: {error}");
+                let text = format!("Fallo de dibujo: {error}");
                 self.set_notice(text);
             }
         }
@@ -965,7 +1232,7 @@ impl App {
             return;
         }
         let Some(rect) = self.crop_rect else {
-            let hint = "arrastra para recortar";
+            let hint = "Arrastra para recortar";
             let width = painter.text_width(hint);
             painter.text(
                 (self.size.0 - width) * 0.5,
@@ -992,7 +1259,7 @@ impl App {
         painter.quad(x, y + h - edge, w, edge, theme::ACCENT);
         painter.quad(x, y, edge, h, theme::ACCENT);
         painter.quad(x + w - edge, y, edge, h, theme::ACCENT);
-        let hint = "enter guarda una copia   esc cancela";
+        let hint = "Enter guarda una copia   Esc cancela";
         let width = painter.text_width(hint);
         painter.text(
             (self.size.0 - width) * 0.5,
@@ -1094,7 +1361,7 @@ impl App {
             theme::TEXT,
             brand,
         );
-        let title = "Arrastra una foto aqui";
+        let title = "Arrastra una foto aquí";
         let title_w = painter.text_width(title);
         painter.text((width - title_w) * 0.5, top, theme::TEXT_DIM, title);
         let button_w = 136.0;
@@ -1123,7 +1390,7 @@ impl App {
             label,
         );
         self.open_button = [x, y, button_w, button_h];
-        let hint = "o pulsa O   tambien puedes soltar una carpeta";
+        let hint = "o pulsa O   también puedes soltar una carpeta";
         let hint_w = painter.text_width(hint);
         painter.text(
             (width - hint_w) * 0.5,
@@ -1137,12 +1404,38 @@ impl App {
     fn open_dialog(&mut self) {
         let Some(files) = rfd::FileDialog::new()
             .set_title("Abrir foto")
-            .add_filter("Imagenes", SUPPORTED_EXTENSIONS)
+            .add_filter("Imágenes", SUPPORTED_EXTENSIONS)
             .pick_files()
         else {
             return;
         };
         self.add_opened(files);
+    }
+
+    /// Draw a photo centred to fit the area with a fixed opacity.
+    fn place_under(
+        &self,
+        painter: &mut Painter,
+        area: [f32; 4],
+        src_w: f32,
+        src_h: f32,
+        key: u64,
+        opacity: f32,
+    ) {
+        let (fit_w, fit_h) = fit_size(src_w, src_h, area[2], area[3]);
+        if fit_w <= 1.0 || fit_h <= 1.0 {
+            return;
+        }
+        let x = area[0] + (area[2] - fit_w) * 0.5;
+        let y = area[1] + (area[3] - fit_h) * 0.5;
+        painter.image(ImageDraw {
+            key,
+            rect: ndc_rect(x, y, fit_w, fit_h, self.size.0, self.size.1),
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0, 0.0, 1.0, 1.0],
+            recipe: EditRecipe::default(),
+            opacity: opacity.clamp(0.0, 1.0),
+        });
     }
 
     fn place_image(
@@ -1324,14 +1617,15 @@ impl App {
         let lines = [
             ("Flechas", "foto anterior / siguiente"),
             ("F", "ajustar a la ventana"),
-            ("1 / 2", "tamano real / 200 %"),
+            ("1 / 2", "tamaño real / 200 %"),
             ("+ / -", "acercar / alejar"),
             ("Arrastrar", "mover con zoom"),
             ("I", "datos del archivo"),
             ("O", "abrir una foto"),
             ("C", "recortar y guardar copia"),
-            ("P", "presentacion"),
+            ("P", "presentación"),
             ("Supr", "mover a la papelera"),
+            ("Clic derecho", "menú: ubicación, configuración"),
             ("F11", "pantalla completa"),
             ("Esc", "cerrar"),
         ];
@@ -1342,7 +1636,7 @@ impl App {
         let y = (self.size.1 - panel_h) * 0.5;
         painter.quad(0.0, 0.0, self.size.0, self.size.1, [0.0, 0.0, 0.0, 0.45]);
         painter.panel(x, y, panel_w, panel_h);
-        painter.text(x + 24.0, y + 18.0, theme::TEXT, "PicToRest   atajos");
+        painter.text(x + 24.0, y + 18.0, theme::TEXT, "PicToRest   Atajos");
         let key_column = x
             + 24.0
             + lines
@@ -1358,8 +1652,457 @@ impl App {
         }
     }
 
-    fn handle_mouse_press(&mut self, x: f32, y: f32, button: MouseButton) {
+    /// Open the right-click menu at the cursor.
+    fn open_menu(&mut self, x: f32, y: f32) {
+        let font = self.font.clone();
+        let line_height = font.as_ref().map(|font| font.line_height()).unwrap_or(20.0);
+        let text_width = |value: &str| {
+            font.as_ref()
+                .map(|font| font.text_width(value))
+                .unwrap_or(0.0)
+        };
+        let has_image = !self.images.is_empty();
+        let entries: [(&'static str, &'static str, MenuAction, bool, bool, bool); 11] = [
+            ("Abrir foto…", "O", MenuAction::Open, true, false, false),
+            (
+                "Abrir ubicación del archivo",
+                "",
+                MenuAction::OpenLocation,
+                has_image,
+                false,
+                false,
+            ),
+            (
+                "Copiar ruta del archivo",
+                "",
+                MenuAction::CopyPath,
+                has_image,
+                false,
+                false,
+            ),
+            (
+                "Datos del archivo",
+                "I",
+                MenuAction::Info,
+                has_image,
+                false,
+                true,
+            ),
+            (
+                if self.crop_mode {
+                    "Cancelar recorte"
+                } else {
+                    "Recortar y guardar copia"
+                },
+                "C",
+                MenuAction::Crop,
+                has_image,
+                false,
+                false,
+            ),
+            (
+                "Presentación",
+                "P",
+                MenuAction::Slideshow,
+                self.images.len() > 1,
+                false,
+                false,
+            ),
+            (
+                "Pantalla completa",
+                "F11",
+                MenuAction::Fullscreen,
+                true,
+                false,
+                true,
+            ),
+            (
+                "Configuración",
+                "",
+                MenuAction::Settings,
+                true,
+                false,
+                false,
+            ),
+            ("Ayuda", "F1", MenuAction::Help, true, false, false),
+            (
+                "Mover a la papelera",
+                "Supr",
+                MenuAction::Delete,
+                has_image,
+                true,
+                true,
+            ),
+            ("Salir", "Q", MenuAction::Quit, true, false, true),
+        ];
+        let padding_x = 12.0;
+        let padding_y = 6.0;
+        let item_height = line_height + 12.0;
+        let separator = 9.0;
+        let mut width = 236.0f32;
+        for (label, shortcut, _, _, _, _) in entries {
+            let mut needed = padding_x * 2.0 + text_width(label);
+            if !shortcut.is_empty() {
+                needed += text_width(shortcut) + 36.0;
+            }
+            width = width.max(needed);
+        }
+        let mut height = padding_y * 2.0;
+        for (_, _, _, _, _, separator_before) in entries {
+            height += item_height;
+            if separator_before {
+                height += separator;
+            }
+        }
+        let left = x.min(self.size.0 - width - 8.0).max(8.0);
+        let top = y.min(self.size.1 - height - 8.0).max(8.0);
+        let mut items = Vec::with_capacity(entries.len());
+        let mut cursor = top + padding_y;
+        for (label, shortcut, action, enabled, danger, separator_before) in entries {
+            if separator_before {
+                cursor += separator;
+            }
+            items.push(MenuItem {
+                label,
+                shortcut,
+                action,
+                enabled,
+                danger,
+                separator_before,
+                rect: [left + 4.0, cursor, width - 8.0, item_height],
+            });
+            cursor += item_height;
+        }
+        self.menu = Some(ContextMenu {
+            rect: [left, top, width, height],
+            items,
+            hover: None,
+        });
+    }
+
+    /// Run one context menu action.
+    fn run_action(&mut self, event_loop: &ActiveEventLoop, action: MenuAction) {
+        match action {
+            MenuAction::Open => self.open_dialog(),
+            MenuAction::OpenLocation => self.open_location(),
+            MenuAction::CopyPath => self.copy_path(),
+            MenuAction::Info => self.info = !self.info,
+            MenuAction::Crop => {
+                if self.crop_mode {
+                    self.cancel_crop();
+                } else {
+                    self.toggle_crop();
+                }
+            }
+            MenuAction::Slideshow => self.toggle_playback(),
+            MenuAction::Fullscreen => self.toggle_fullscreen(),
+            MenuAction::Settings => {
+                self.help = false;
+                self.settings_open = true;
+            }
+            MenuAction::Delete => self.delete_current(),
+            MenuAction::Help => {
+                self.info = false;
+                self.help = !self.help;
+            }
+            MenuAction::Quit => event_loop.exit(),
+        }
+    }
+
+    /// Show the current photo in File Explorer with the file selected.
+    fn open_location(&mut self) {
+        let Some(path) = self.images.get(self.index).cloned() else {
+            return;
+        };
+        if let Err(error) = util::reveal_in_folder(&path) {
+            self.set_notice(format!("No se pudo abrir la ubicación: {error}"));
+        }
+    }
+
+    /// Copy the full path of the current photo to the clipboard.
+    fn copy_path(&mut self) {
+        let Some(path) = self.images.get(self.index).cloned() else {
+            return;
+        };
+        match util::copy_text(&path.display().to_string()) {
+            Ok(()) => self.set_notice("Ruta copiada al portapapeles"),
+            Err(error) => self.set_notice(format!("No se pudo copiar la ruta: {error}")),
+        }
+    }
+
+    /// Right-click menu, drawn like the other overlays.
+    fn draw_menu(&mut self, painter: &mut Painter) {
+        let Some(menu) = self.menu.as_ref() else {
+            return;
+        };
+        let [x, y, w, h] = menu.rect;
+        painter.rounded(x + 3.0, y + 12.0, w, h, RADIUS, theme::SHADOW);
+        painter.panel(x, y, w, h);
+        for (index, item) in menu.items.iter().enumerate() {
+            if item.separator_before {
+                painter.quad(x + 8.0, item.rect[1] - 4.5, w - 16.0, 1.0, theme::BORDER);
+            }
+            let hovered = menu.hover == Some(index) && item.enabled;
+            if hovered {
+                painter.rounded(
+                    item.rect[0],
+                    item.rect[1],
+                    item.rect[2],
+                    item.rect[3],
+                    6.0,
+                    theme::PANEL_SOFT,
+                );
+            }
+            let disabled = [
+                theme::TEXT_DIM[0],
+                theme::TEXT_DIM[1],
+                theme::TEXT_DIM[2],
+                0.40,
+            ];
+            let color = if !item.enabled {
+                disabled
+            } else if item.danger {
+                theme::DANGER
+            } else if hovered {
+                theme::TEXT
+            } else {
+                [0.87, 0.89, 0.92, 1.0]
+            };
+            let text_y = item.rect[1] + painter.vertical_padding(item.rect[3]);
+            painter.text(item.rect[0] + 12.0, text_y, color, item.label);
+            if !item.shortcut.is_empty() {
+                let shortcut_w = painter.text_width(item.shortcut);
+                painter.text(
+                    x + w - 14.0 - shortcut_w,
+                    text_y,
+                    if item.enabled {
+                        theme::TEXT_DIM
+                    } else {
+                        disabled
+                    },
+                    item.shortcut,
+                );
+            }
+        }
+    }
+
+    /// Settings overlay: slideshow timing and photo transitions.
+    fn draw_settings(&mut self, painter: &mut Painter) {
+        let width = 460.0_f32.min(self.size.0 - 60.0);
+        let line = painter.line_height();
+        let row = line + 22.0;
+        let height = 18.0 + line + 16.0 + row * 2.0 + 18.0 + 32.0 + 16.0;
+        let x = ((self.size.0 - width) * 0.5).max(20.0);
+        let y = ((self.size.1 - height) * 0.5).max(20.0);
+        self.settings_panel = [x, y, width, height];
+        painter.quad(0.0, 0.0, self.size.0, self.size.1, [0.0, 0.0, 0.0, 0.45]);
+        painter.panel(x, y, width, height);
+        painter.text(x + 24.0, y + 18.0, theme::TEXT, "Configuración");
+        let mut cursor = y + 18.0 + line + 16.0;
+        let button_h = 28.0;
+        // Row 1: slideshow interval.
+        painter.text(
+            x + 24.0,
+            cursor + painter.vertical_padding(button_h),
+            theme::TEXT_DIM,
+            "Presentación automática",
+        );
+        let minus = [x + width - 176.0, cursor, 30.0, button_h];
+        let value = [minus[0] + 34.0, cursor, 68.0, button_h];
+        let plus = [value[0] + 72.0, cursor, 30.0, button_h];
+        for (rect, glyph) in [(minus, "-"), (plus, "+")] {
+            let hovered = inside(rect, self.cursor.0, self.cursor.1);
+            if hovered {
+                painter.rounded(
+                    rect[0] - 1.0,
+                    rect[1] - 1.0,
+                    rect[2] + 2.0,
+                    rect[3] + 2.0,
+                    7.0,
+                    theme::ACCENT,
+                );
+            }
+            painter.rounded(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                6.0,
+                if hovered {
+                    theme::PANEL_SOFT
+                } else {
+                    theme::PANEL
+                },
+            );
+            let glyph_w = painter.text_width(glyph);
+            painter.text(
+                rect[0] + (rect[2] - glyph_w) * 0.5,
+                rect[1] + painter.vertical_padding(rect[3]),
+                theme::TEXT,
+                glyph,
+            );
+        }
+        self.settings_minus = minus;
+        self.settings_plus = plus;
+        let seconds = format!("{:.0} s", self.settings.slide_seconds);
+        let seconds_w = painter.text_width(&seconds);
+        painter.text(
+            value[0] + (value[2] - seconds_w) * 0.5,
+            value[1] + painter.vertical_padding(value[3]),
+            theme::TEXT,
+            &seconds,
+        );
+        // Row 2: smooth transitions.
+        cursor += row;
+        painter.text(
+            x + 24.0,
+            cursor + painter.vertical_padding(button_h),
+            theme::TEXT_DIM,
+            "Transición suave entre fotos",
+        );
+        let toggle = [x + width - 176.0, cursor, 142.0, button_h];
+        let on = self.settings.transitions;
+        let hovered = inside(toggle, self.cursor.0, self.cursor.1);
+        if hovered {
+            painter.rounded(
+                toggle[0] - 1.0,
+                toggle[1] - 1.0,
+                toggle[2] + 2.0,
+                toggle[3] + 2.0,
+                7.0,
+                theme::ACCENT,
+            );
+        }
+        painter.rounded(
+            toggle[0],
+            toggle[1],
+            toggle[2],
+            toggle[3],
+            6.0,
+            if on { theme::ACCENT_DIM } else { theme::PANEL },
+        );
+        let label = if on { "Activada" } else { "Desactivada" };
+        let label_w = painter.text_width(label);
+        painter.text(
+            toggle[0] + (toggle[2] - label_w) * 0.5,
+            toggle[1] + painter.vertical_padding(toggle[3]),
+            if on { theme::TEXT } else { theme::TEXT_DIM },
+            label,
+        );
+        self.settings_toggle = toggle;
+        // Close button.
+        let close = [x + width - 130.0, y + height - 16.0 - 32.0, 106.0, 32.0];
+        let hovered = inside(close, self.cursor.0, self.cursor.1);
+        if hovered {
+            painter.rounded(
+                close[0] - 1.0,
+                close[1] - 1.0,
+                close[2] + 2.0,
+                close[3] + 2.0,
+                RADIUS + 1.0,
+                theme::ACCENT,
+            );
+        }
+        painter.rounded(
+            close[0],
+            close[1],
+            close[2],
+            close[3],
+            RADIUS,
+            if hovered {
+                theme::PANEL_SOFT
+            } else {
+                theme::PANEL
+            },
+        );
+        let close_label = "Cerrar";
+        let close_w = painter.text_width(close_label);
+        painter.text(
+            close[0] + (close[2] - close_w) * 0.5,
+            close[1] + painter.vertical_padding(close[3]),
+            theme::ACCENT,
+            close_label,
+        );
+        self.settings_close = close;
+    }
+
+    /// Move the keyboard highlight through the enabled menu items.
+    fn move_menu_hover(&mut self, delta: isize) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let enabled: Vec<usize> = menu
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.enabled)
+            .map(|(index, _)| index)
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = menu
+            .hover
+            .and_then(|index| enabled.iter().position(|candidate| *candidate == index));
+        let next = match current {
+            Some(position) => {
+                (position as isize + delta).rem_euclid(enabled.len() as isize) as usize
+            }
+            None if delta >= 0 => 0,
+            None => enabled.len() - 1,
+        };
+        menu.hover = Some(enabled[next]);
+        self.set_cursor_icon(CursorIcon::Pointer);
+    }
+
+    fn handle_mouse_press(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    ) {
+        if button == MouseButton::Right {
+            self.help = false;
+            self.settings_open = false;
+            self.drag = None;
+            self.open_menu(x, y);
+            return;
+        }
         if button != MouseButton::Left {
+            return;
+        }
+        if let Some(menu) = self.menu.take() {
+            if let Some(item) = menu
+                .items
+                .iter()
+                .find(|item| item.enabled && inside(item.rect, x, y))
+            {
+                self.run_action(event_loop, item.action);
+            }
+            return;
+        }
+        if self.settings_open {
+            if inside(self.settings_minus, x, y) {
+                self.settings.slide_seconds = (self.settings.slide_seconds - 1.0).clamp(1.0, 30.0);
+                self.settings.save();
+                if self.playing {
+                    self.slide_at =
+                        Some(Instant::now() + Duration::from_secs_f32(self.settings.slide_seconds));
+                }
+            } else if inside(self.settings_plus, x, y) {
+                self.settings.slide_seconds = (self.settings.slide_seconds + 1.0).clamp(1.0, 30.0);
+                self.settings.save();
+                if self.playing {
+                    self.slide_at =
+                        Some(Instant::now() + Duration::from_secs_f32(self.settings.slide_seconds));
+                }
+            } else if inside(self.settings_toggle, x, y) {
+                self.settings.transitions = !self.settings.transitions;
+                self.settings.save();
+            } else if inside(self.settings_close, x, y) || !inside(self.settings_panel, x, y) {
+                self.settings_open = false;
+            }
             return;
         }
         if self.images.is_empty() {
@@ -1409,6 +2152,34 @@ impl App {
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        if self.menu.is_some() {
+            let hover = self.menu.as_ref().and_then(|menu| {
+                menu.items
+                    .iter()
+                    .position(|item| item.enabled && inside(item.rect, x, y))
+            });
+            if let Some(menu) = self.menu.as_mut() {
+                menu.hover = hover;
+            }
+            self.set_cursor_icon(if hover.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+            return;
+        }
+        if self.settings_open {
+            let over = inside(self.settings_minus, x, y)
+                || inside(self.settings_plus, x, y)
+                || inside(self.settings_toggle, x, y)
+                || inside(self.settings_close, x, y);
+            self.set_cursor_icon(if over {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+            return;
+        }
         if self.crop_mode {
             if let Some(start) = self.crop_start {
                 let image = self.image_rect;
@@ -1460,6 +2231,9 @@ impl App {
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.menu.is_some() || self.settings_open {
+            return;
+        }
         let amount = match delta {
             MouseScrollDelta::LineDelta(_, y) => y * 40.0,
             MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
@@ -1542,6 +2316,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.crop_start = None;
                 self.crop_rect = None;
                 self.drag = None;
+                self.menu = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -1550,6 +2325,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Do not keep a drag or selection that the user cannot finish.
                 self.drag = None;
                 self.crop_start = None;
+                self.menu = None;
             }
             WindowEvent::CursorLeft { .. } => {
                 self.open_hover = false;
@@ -1558,16 +2334,14 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_mouse_move(position.x as f32, position.y as f32);
-                if self.drag.is_some() || self.crop_start.is_some() {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
                     let (x, y) = self.cursor;
-                    self.handle_mouse_press(x, y, button);
+                    self.handle_mouse_press(event_loop, x, y, button);
                 } else {
                     self.drag = None;
                     self.crop_start = None;
@@ -1641,7 +2415,8 @@ impl ApplicationHandler<UserEvent> for App {
             let due = self.slide_at.map(|at| at <= Instant::now()).unwrap_or(true);
             if due {
                 self.step(1);
-                self.slide_at = Some(Instant::now() + Duration::from_secs_f32(SLIDE));
+                self.slide_at =
+                    Some(Instant::now() + Duration::from_secs_f32(self.settings.slide_seconds));
             }
             if let Some(at) = self.slide_at {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(at));

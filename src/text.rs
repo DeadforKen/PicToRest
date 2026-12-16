@@ -12,7 +12,7 @@ use fontdue::{Font as DueFont, FontSettings};
 use crate::scene::UiQuad;
 
 /// Characters packed into the atlas.
-const CHARS: &str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~…·—°×áéíóúñÁÉÍÓÚÑ"##;
+const CHARS: &str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~…·—°×¿¡áéíóúüñÁÉÍÓÚÜÑ"##;
 
 /// Font files tried in order.
 const SYSTEM_FONTS: &[&str] = &[

@@ -89,6 +89,22 @@ pub fn sniff(head: &[u8]) -> FormatKind {
     if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
         return FormatKind::Tiff;
     }
+    if head.starts_with(b"qoif") {
+        return FormatKind::Qoi;
+    }
+    if head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE") {
+        return FormatKind::Hdr;
+    }
+    if head.starts_with(&[0x00, 0x00, 0x01, 0x00]) || head.starts_with(&[0x00, 0x00, 0x02, 0x00]) {
+        return FormatKind::Ico;
+    }
+    if head.len() >= 2
+        && head[0] == b'P'
+        && matches!(head[1], b'1'..=b'6')
+        && (head.len() == 2 || head[2].is_ascii_whitespace() || head[2] == b'#')
+    {
+        return FormatKind::Pnm;
+    }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         let brand = &head[8..12];
         return match brand {
@@ -137,6 +153,11 @@ pub fn detect_format(path: &Path) -> FormatKind {
             "webp" => FormatKind::Webp,
             "tif" | "tiff" => FormatKind::Tiff,
             "bmp" => FormatKind::Bmp,
+            "ico" => FormatKind::Ico,
+            "tga" => FormatKind::Tga,
+            "qoi" => FormatKind::Qoi,
+            "pnm" | "pbm" | "pgm" | "ppm" => FormatKind::Pnm,
+            "hdr" => FormatKind::Hdr,
             "avif" => FormatKind::Avif,
             "heif" | "heic" => FormatKind::Heif,
             _ => FormatKind::Unknown,
@@ -295,13 +316,15 @@ fn fit_within(image: RgbaImage, limits: DecodeLimits) -> RgbaImage {
 fn decode_with_reader(
     path: &Path,
     reader: image::ImageReader<BufReader<File>>,
+    image_format: image::ImageFormat,
     limits: DecodeLimits,
 ) -> Result<RgbaImage> {
     let (width, height) = reader
         .into_dimensions()
         .map_err(|e| AppError::Decode(format!("{}: {e}", path.display())))?;
     validate_dimensions(width, height, limits)?;
-    let reader = open_reader(path)?;
+    let mut reader = open_reader(path)?;
+    reader.set_format(image_format);
     let decoded: DynamicImage = reader
         .decode()
         .map_err(|e| AppError::Decode(format!("{}: {e}", path.display())))?;
@@ -400,14 +423,23 @@ pub fn decode_image(path: &Path, limits: DecodeLimits) -> Result<(DecodedImage, 
         ));
     }
     let exif = read_exif(path);
-    let reader = open_reader(path)?;
+    let mut reader = open_reader(path)?;
     if reader.format().is_none() {
+        // Formats without a reliable signature (TGA, some PNM files) fall back
+        // to the extension so they open like the rest.
+        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+            if let Some(image_format) = image::ImageFormat::from_extension(extension) {
+                reader.set_format(image_format);
+            }
+        }
+    }
+    let Some(image_format) = reader.format() else {
         return Err(AppError::UnsupportedFormat(format!(
             "{}: no decoder matched the file contents",
             path.display()
         )));
-    }
-    let rgba = decode_with_reader(path, reader, limits)?;
+    };
+    let rgba = decode_with_reader(path, reader, image_format, limits)?;
     let oriented = apply_orientation(rgba, exif.orientation);
     let fitted = fit_within(oriented, limits);
     let mut meta = PhotoMeta {

@@ -119,6 +119,87 @@ pub fn default_pictures_dir() -> Option<PathBuf> {
     None
 }
 
+/// Show a file in the system file manager with the file selected.
+#[cfg(windows)]
+pub fn reveal_in_folder(path: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().replace('/', "\\");
+    let clean = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{clean}\""))
+        .spawn()?;
+    Ok(())
+}
+
+/// Show the parent folder in the system file manager.
+#[cfg(not(windows))]
+pub fn reveal_in_folder(path: &Path) -> io::Result<()> {
+    let folder = path.parent().unwrap_or(path);
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(folder)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Copy plain text to the system clipboard.
+#[cfg(windows)]
+pub fn copy_text(text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("clip")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the clipboard tool failed"))
+    }
+}
+
+/// Copy plain text to the system clipboard.
+#[cfg(not(windows))]
+pub fn copy_text(text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+    };
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no clipboard tool found");
+    for (program, args) in candidates {
+        match Command::new(*program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                return child.wait().map(|_| ());
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
 /// Truncate a string on a character boundary and add an ellipsis when needed.
 pub fn ellipsize(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {

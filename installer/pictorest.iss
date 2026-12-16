@@ -1,4 +1,4 @@
-; Inno Setup script for PicToRest.
+; Inno Setup 6 script for PicToRest.
 ; Build: ISCC.exe installer\pictorest.iss
 ; Optional: ISCC.exe /DMyAppVersion=1.2.3 installer\pictorest.iss
 
@@ -9,33 +9,44 @@
 #define MyAppName "PicToRest"
 #define MyAppPublisher "PicToRest"
 #define MyAppExeName "pictorest.exe"
+#define MyAppDescription "Visor de fotos minimalista para Windows"
 
 [Setup]
 AppId={{7C3E2B54-9A1D-4F6E-8B2C-5D4A1E9F0C31}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppPublisher={#MyAppPublisher}
 AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL=https://github.com/pictorest/pictorest
+AppSupportURL=https://github.com/pictorest/pictorest/issues
+AppUpdatesURL=https://github.com/pictorest/pictorest/releases
+AppComments={#MyAppDescription}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+DisableWelcomePage=no
 OutputDir=..\dist
 OutputBaseFilename=PicToRest-{#MyAppVersion}-setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
+LicenseFile=..\LICENSE
 ChangesAssociations=yes
 CloseApplications=yes
+CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=no
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+WizardResizable=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+UsePreviousAppDir=yes
+ShowLanguageDialog=auto
+SetupLogging=yes
 MinVersion=10.0
-LicenseFile=..\LICENSE
 
 [Languages]
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
@@ -48,9 +59,11 @@ Name: "associate"; Description: "Abrir fotos con PicToRest"; GroupDescription: "
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
@@ -59,7 +72,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 [Code]
 function AssocExtensionCount: Integer;
 begin
-  Result := 24;
+  Result := 32;
 end;
 
 function AssocExtension(Index: Integer): String;
@@ -90,6 +103,14 @@ begin
     21: Result := '.raf';
     22: Result := '.pef';
     23: Result := '.srw';
+    24: Result := '.ico';
+    25: Result := '.tga';
+    26: Result := '.qoi';
+    27: Result := '.pnm';
+    28: Result := '.pbm';
+    29: Result := '.pgm';
+    30: Result := '.ppm';
+    31: Result := '.hdr';
   end;
 end;
 
@@ -103,7 +124,7 @@ begin
   Executable := ExpandConstant('{app}\{#MyAppExeName}');
   RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationName', '{#MyAppName}');
   RegWriteStringValue(HKCU, 'Software\PicToRest\Capabilities', 'ApplicationDescription',
-    'Visor de fotos minimalista');
+    '{#MyAppDescription}');
   for Index := 0 to AssocExtensionCount - 1 do
   begin
     Extension := AssocExtension(Index);

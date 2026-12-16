@@ -5,8 +5,9 @@ use std::path::Path;
 /// File extensions PicToRest can try to open. The magic bytes still win at
 /// decode time; this list only drives folder walks.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "tif", "tiff", "bmp", "avif",
-    "heif", "heic", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "tif", "tiff", "bmp", "ico", "tga",
+    "qoi", "pnm", "pbm", "pgm", "ppm", "hdr", "avif", "heif", "heic", "dng", "cr2", "cr3", "nef",
+    "arw", "orf", "rw2", "raf", "pef", "srw",
 ];
 
 /// Files and folders that are never indexed.
@@ -73,6 +74,11 @@ pub enum FormatKind {
     Webp,
     Tiff,
     Bmp,
+    Ico,
+    Tga,
+    Qoi,
+    Pnm,
+    Hdr,
     Avif,
     Heif,
     Raw,
@@ -89,6 +95,11 @@ impl FormatKind {
             Self::Webp => "WebP",
             Self::Tiff => "TIFF",
             Self::Bmp => "BMP",
+            Self::Ico => "ICO",
+            Self::Tga => "TGA",
+            Self::Qoi => "QOI",
+            Self::Pnm => "PNM",
+            Self::Hdr => "HDR",
             Self::Avif => "AVIF",
             Self::Heif => "HEIF",
             Self::Raw => "RAW",
